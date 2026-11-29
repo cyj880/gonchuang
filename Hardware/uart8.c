@@ -1,46 +1,15 @@
-#include "stm32f4xx.h"
+#include "uart8.h"
 #include "FreeRTOS.h"
 #include "task.h"
-#include "uart8.h"
 #include <string.h>
 
-/**
-  * UART8 —— 摄像头链路 + 任务码显示屏转发口
-  *   PE0 = RX ← MaixCam 的 TX：收二维码内容(任务码)
-  *   PE1 = TX → 任务码显示屏的 USART2_RX：转发任务码 + 搬运信息
-  * 接收在 UART8_IRQHandler 里逐字节喂进 UART8_RxByte()。
-  *
- * 摄像头帧（AA 55 | LEN | 内容 | SUM）解析任务码：
- *   内容里的数字 -> 任务码（集满 12 位即发布）；摄像头只发内容不回传坐标
- * 摄像头扫到码才发、没码时静默；车端用 CAM_FRESH_MS 内有没有新帧判目标在不在。
- * 校验和不对的帧直接丢弃，不会污染任务码。
-  * 另外兼容"摄像头直接发纯文本内容"的情况（没有 AA 55 帧头时按 ASCII 解析）。
-  */
+/* UART8 TX (PE1) 转发任务码和搬运计数给显示屏。扫码通过USART3接收。 */
 
 TaskLinkCode g_link;
 TaskLinkStat g_link_stat;
 
-/* ---------------- 摄像头帧解析状态 ---------------- */
-#define CAM_ST_H1   0       /* 找 0xAA */
-#define CAM_ST_H2   1       /* 找 0x55 */
-#define CAM_ST_LEN  2       /* 读内容长度 */
-#define CAM_ST_PAY  3       /* 读内容 */
-#define CAM_ST_SUM  4       /* 读校验和 */
-
-static uint8_t  cam_st;
-static uint8_t  cam_len;                    /* 本帧内容长度 */
-static uint8_t  cam_idx;
-static uint8_t  cam_buf[CAM_PAY_MAX];       /* 本帧内容 */
-static uint8_t  cam_sum;                    /* 累加校验 */
-
-static volatile uint8_t  g_cam_ok     = 0;
-static volatile uint16_t g_cam_frames = 0;
-static volatile uint16_t g_cam_bad    = 0;
-static volatile TickType_t g_cam_last_tick = 0;   /* 最近一帧有效帧的节拍,判"码还在不在"用 */
-
 /* ---------------- 任务码解析 ---------------- */
 static uint8_t  rx_dig[TASK_LINK_DIGITS];
-static uint8_t  rx_cnt;
 static uint8_t  rx_last[TASK_LINK_DIGITS];  /* 上一次已发布的码，用来判重 */
 static uint8_t  rx_have_last;
 
@@ -52,40 +21,28 @@ void UART8_Init(uint32_t baud)
 {
     GPIO_InitTypeDef GPIO_InitStructure;
     USART_InitTypeDef USART_InitStructure;
-    NVIC_InitTypeDef NVIC_InitStructure;
 
     /*开启时钟*/
     RCC_APB1PeriphClockCmd(RCC_APB1Periph_UART8, ENABLE);        //UART8挂APB1
     RCC_AHB1PeriphClockCmd(RCC_AHB1Periph_GPIOE, ENABLE);
 
-    /*GPIO：PE0/PE1 复用推挽，映射到 UART8*/
-    GPIO_PinAFConfig(GPIOE, GPIO_PinSource0, GPIO_AF_UART8);     //PE0 = UART8_RX（接摄像头 TX）
     GPIO_PinAFConfig(GPIOE, GPIO_PinSource1, GPIO_AF_UART8);     //PE1 = UART8_TX（接显示屏 RX）
-    GPIO_InitStructure.GPIO_Pin = GPIO_Pin_0 | GPIO_Pin_1;
+    GPIO_InitStructure.GPIO_Pin = GPIO_Pin_1;
     GPIO_InitStructure.GPIO_Mode = GPIO_Mode_AF;
     GPIO_InitStructure.GPIO_OType = GPIO_OType_PP;
     GPIO_InitStructure.GPIO_Speed = GPIO_Speed_50MHz;
-    GPIO_InitStructure.GPIO_PuPd = GPIO_PuPd_UP;                 //RX上拉，防止悬空乱码
+    GPIO_InitStructure.GPIO_PuPd = GPIO_PuPd_UP;                 //TX空闲为高
     GPIO_Init(GPIOE, &GPIO_InitStructure);
 
-    /*USART：收发模式（Mode_Rx | Mode_Tx），115200-8-N-1*/
+    /*USART：仅发送，115200-8-N-1*/
     USART_InitStructure.USART_BaudRate = baud;
     USART_InitStructure.USART_WordLength = USART_WordLength_8b;
     USART_InitStructure.USART_StopBits = USART_StopBits_1;
     USART_InitStructure.USART_Parity = USART_Parity_No;
     USART_InitStructure.USART_HardwareFlowControl = USART_HardwareFlowControl_None;
-    USART_InitStructure.USART_Mode = USART_Mode_Rx | USART_Mode_Tx;
+    USART_InitStructure.USART_Mode = USART_Mode_Tx;
     USART_Init(UART8, &USART_InitStructure);
 
-    /*NVIC：抢占优先级6（数值≥5，落在 configMAX_SYSCALL_INTERRUPT_PRIORITY
-      管辖范围内，之后若要在中断里调 FreeRTOS FromISR API 也安全）*/
-    NVIC_InitStructure.NVIC_IRQChannel = UART8_IRQn;
-    NVIC_InitStructure.NVIC_IRQChannelPreemptionPriority = 6;
-    NVIC_InitStructure.NVIC_IRQChannelSubPriority = 0;
-    NVIC_InitStructure.NVIC_IRQChannelCmd = ENABLE;
-    NVIC_Init(&NVIC_InitStructure);
-
-    USART_ITConfig(UART8, USART_IT_RXNE, ENABLE);                //开接收中断
     USART_Cmd(UART8, ENABLE);
 }
 
@@ -107,20 +64,6 @@ void UART8_SendString(const char *str)
     while (*str)
     {
         UART8_SendByte((uint8_t)*str++);
-    }
-}
-
-/* UART8 接收中断：逐字节喂入解析器 */
-void UART8_IRQHandler(void)
-{
-    if (USART_GetITStatus(UART8, USART_IT_RXNE) != RESET)
-    {
-        UART8_RxByte((uint8_t)USART_ReceiveData(UART8));         //读DR同时清RXNE
-    }
-
-    if (USART_GetFlagStatus(UART8, USART_FLAG_ORE) != RESET)     //溢出错误清除：读SR再读DR
-    {
-        USART_ReceiveData(UART8);
     }
 }
 
@@ -161,8 +104,7 @@ static void Code_Publish(void)
     if (!same) g_link.changed = 1;              /* 只有内容变了才算"新码" */
 }
 
-/* 网页0x1B注入任务码(模拟扫码): 12个ASCII '1'~'6'。
-   合法=1并按摄像头同款逻辑发布; 含0/7/8/9等=0, g_link不变。 */
+/* RDK、开机预置值与网页0x1B共用，合法的12位ASCII数字才发布。 */
 uint8_t UART8_InjectTask(const uint8_t *digits)
 {
     uint8_t i;
@@ -174,124 +116,11 @@ uint8_t UART8_InjectTask(const uint8_t *digits)
     return 1;
 }
 
-/* 只累计数字：其它可见字符当分隔符忽略，控制字符清空候选 */
-static void Code_Feed(uint8_t ch)
-{
-    if (ch >= '0' && ch <= '9')
-    {
-        if (rx_cnt < TASK_LINK_DIGITS)
-        {
-            rx_dig[rx_cnt++] = ch;
-            if (rx_cnt >= TASK_LINK_DIGITS)
-            {
-                Code_Publish();
-                rx_cnt = 0;                     /* 允许紧接着又来一帧 */
-            }
-        }
-    }
-    else if (ch < 0x20)
-    {
-        rx_cnt = 0;
-    }
-}
-
-/* 逐字节解析摄像头数据（中断里调用，不要加阻塞操作） */
-void UART8_RxByte(uint8_t ch)
-{
-    switch (cam_st)
-    {
-    case CAM_ST_H1:
-        if (ch == 0xAA) cam_st = CAM_ST_H2;
-        else            Code_Feed(ch);           /* 兼容纯文本内容 */
-        break;
-
-    case CAM_ST_H2:
-        if (ch == 0x55)
-        {
-            cam_st = CAM_ST_LEN;
-        }
-        else
-        {
-            cam_st = (ch == 0xAA) ? CAM_ST_H2 : CAM_ST_H1;   /* 允许 AA AA 55 这种重叠 */
-            Code_Feed(ch);
-        }
-        break;
-
-    case CAM_ST_LEN:
-        cam_len = ch;
-        cam_sum = ch;                            /* 校验和从长度字节开始累加 */
-        cam_idx = 0;
-        if (cam_len > CAM_PAY_MAX)               /* 长度不合理，丢帧重新同步 */
-        {
-            g_cam_bad++;
-            cam_st = CAM_ST_H1;
-        }
-        else if (cam_len == 0)                   /* 空内容帧(现在摄像头不会发,兼容保留) */
-        {
-            cam_st = CAM_ST_SUM;
-        }
-        else
-        {
-            cam_st = CAM_ST_PAY;
-        }
-        break;
-
-    case CAM_ST_PAY:
-        /* 内容里又冒出 AA 55：说明上一帧的长度字节被干扰带偏了(比如上电时收到半帧)，
-           直接按"这一帧从这里重新开始"处理，下一字节当作长度，立刻恢复同步 */
-        if (cam_idx > 0 && cam_buf[cam_idx - 1] == 0xAA && ch == 0x55)
-        {
-            g_cam_bad++;
-            cam_st = CAM_ST_LEN;
-            break;
-        }
-        cam_buf[cam_idx++] = ch;
-        cam_sum += ch;
-        if (cam_idx >= cam_len) cam_st = CAM_ST_SUM;
-        break;
-
-    case CAM_ST_SUM:
-        if (ch == cam_sum)                       /* 校验通过，帧有效 */
-        {
-            uint8_t i;
-
-            g_cam_frames++;
-            /* 一帧内容就是一个完整二维码，先把候选清空，
-               避免上次上电/丢帧时残留的半个码和新码拼成错码 */
-            rx_cnt = 0;
-            for (i = 0; i < cam_len; i++) Code_Feed(cam_buf[i]);   /* 内容里的数字 -> 任务码 */
-            g_cam_ok = 1;
-            g_cam_last_tick = xTaskGetTickCountFromISR();
-        }
-        else
-        {
-            g_cam_bad++;
-        }
-        cam_st = CAM_ST_H1;
-        break;
-
-    default:
-        cam_st = CAM_ST_H1;
-        break;
-    }
-}
-
-/* 初始化：解析器与统计清零 */
+/* 初始化任务码与统计。 */
 void UART8_LinkInit(void)
 {
     uint8_t i;
 
-    cam_st  = CAM_ST_H1;
-    cam_len = 0;
-    cam_idx = 0;
-    cam_sum = 0;
-
-    g_cam_ok     = 0;
-    g_cam_frames = 0;
-    g_cam_bad    = 0;
-    g_cam_last_tick = 0;
-
-    rx_cnt = 0;
     rx_have_last = 0;
 
     g_link.valid   = 0;
@@ -366,19 +195,45 @@ uint8_t UART8_StoreRing(uint8_t idx)
     return g_link.ring[0][idx];
 }
 
-/* 第二批第 idx 件在暂存区要码垛到"同色第一批物料"所在的那个环上；
-   第一批里没有同色物料时返回 -1（该件无法码垛计分） */
+/* 第二批暂存：先保留全部同色底座，再按物料顺序分配剩余环(小环号优先)。
+   不同色也继续放置；先全批匹配，避免前面的不同色物料抢占后面的同色环。
+   调用方在任务码快照临界区内查询；不修改原始扫码环号。非法计划返回-1。 */
 int8_t UART8_StackRing(uint8_t idx)
 {
-    uint8_t c, j;
+    uint8_t i, j, colors[2] = {0, 0}, rings = 0, used = 0;
+    uint8_t target[3] = {0, 0, 0};
 
     if (idx > 2) return -1;
-    c = g_link.color[1][idx];
-    for (j = 0; j < 3; j++)
+    for (i = 0; i < 3; ++i)
     {
-        if (g_link.color[0][j] == c) return (int8_t)g_link.ring[0][j];
+        uint8_t ring = g_link.ring[0][i];
+        if (ring < 1u || ring > 3u || (rings & (1u << ring))) return -1;
+        rings |= (uint8_t)(1u << ring);
+        for (j = 0; j < 2; ++j)
+        {
+            uint8_t color = g_link.color[j][i];
+            if (color < 1u || color > 6u || (colors[j] & (1u << color))) return -1;
+            colors[j] |= (uint8_t)(1u << color);
+        }
     }
-    return -1;
+    for (i = 0; i < 3; ++i)
+        for (j = 0; j < 3; ++j)
+            if (g_link.color[1][i] == g_link.color[0][j])
+            {
+                target[i] = g_link.ring[0][j];
+                used |= (uint8_t)(1u << target[i]);
+                break;
+            }
+    for (i = 0; i < 3; ++i)
+        if (!target[i])
+            for (j = 1; j <= 3; ++j)
+                if (!(used & (1u << j)))
+                {
+                    target[i] = j;
+                    used |= (uint8_t)(1u << j);
+                    break;
+                }
+    return (int8_t)target[idx];
 }
 
 const char* UART8_ColorName(uint8_t color)
@@ -422,21 +277,7 @@ uint8_t UART8_PickOfRing(uint8_t batch, uint8_t ring)
 }
 
 /* ==================================================================
-   四、摄像头链路状态（画面里有没有码）
-   ================================================================== */
-uint16_t UART8_CamFrames(void)     { return g_cam_frames; }
-uint16_t UART8_CamBadFrames(void)  { return g_cam_bad; }
-
-/* 画面里有没有码:摄像头只发内容不回传坐标,扫到才发、没码静默,
-   所以用"多久没来新帧"判断——超过 CAM_FRESH_MS 没收到有效帧即视为无码 */
-uint8_t  UART8_CamHasTarget(void)
-{
-    return g_cam_ok &&
-           (xTaskGetTickCount() - g_cam_last_tick) < pdMS_TO_TICKS(CAM_FRESH_MS);
-}
-
-/* ==================================================================
-   五、转发给任务码显示屏
+   四、转发给任务码显示屏
    ================================================================== */
 
 /* 发一个 0~99 的十进制数（不依赖 printf，省 Flash） */

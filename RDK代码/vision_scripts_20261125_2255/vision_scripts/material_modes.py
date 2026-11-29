@@ -6,10 +6,11 @@ import math
 import time
 
 import cv2
+import numpy as np
 
 from mode_worker import ModeWorker
-from material_grasp import (GraspMotionJudge, GraspParams, REGION_NONE,
-                            REGION_PRIORITY, STATE_NAMES,
+from material_grasp import (GraspMotionJudge, GraspParams, IMAGE_H, IMAGE_W,
+                            REGION_NONE, REGION_PRIORITY, STATE_NAMES,
                             STATE_MULTI, STATE_READY)
 from material_color_detect import (COLOR_NAMES, ColorConfigError,
                                    annotate_blobs, draw_debug_label, find_material_blobs,
@@ -111,11 +112,32 @@ class MaterialModeWorker(ModeWorker):
                         cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1,
                         cv2.LINE_AA)
 
+    def _process_roi(self):
+        """追踪模式识别 ROI（2026-11-17 用户定案）：左取 REGION 2 左边界、
+        右取 REGION 3 右边界、下取 REGION 1 下边界，上侧不裁——随
+        --grasp-region* 参数自动联动，ROI 外像素清零不参与识别。"""
+        p = self.grasp_params
+        x0 = max(0, min(IMAGE_W - 1, int(round(p.region2_cx - p.region2_w / 2))))
+        x1 = max(x0 + 1, min(IMAGE_W, int(round(p.region3_cx + p.region3_w / 2))))
+        y1 = max(1, min(IMAGE_H, int(round(p.region_cy + p.region_h / 2))))
+        return x0, 0, x1, y1
+
     def _process(self, frame, source_ns, generation):
         started = time.monotonic()
         undist = self.und.remap(frame)
         canvas = undist.copy()
+        working = undist
         if self.track:
+            x0, _, x1, y1 = self._process_roi()
+            # ROI 外像素清零不参与识别（纯黑 S=0 不命中任何色掩膜），
+            # 画布同步压暗直观显示裁剪范围；区域框在压暗后绘制保持高亮。
+            working = undist.copy()
+            working[:, :x0] = 0
+            working[:, x1:] = 0
+            working[y1:, :] = 0
+            canvas[:, :x0] = (canvas[:, :x0] * 0.35).astype(np.uint8)
+            canvas[:, x1:] = (canvas[:, x1:] * 0.35).astype(np.uint8)
+            canvas[y1:, :] = (canvas[y1:, :] * 0.35).astype(np.uint8)
             self._draw_regions(canvas)
         if self._config_error:
             cv2.putText(canvas, 'HSV CONFIG ERROR - see terminal', (8, 100),
@@ -129,7 +151,7 @@ class MaterialModeWorker(ModeWorker):
             return
 
         blobs, ambiguous = resolve_color_overlaps(
-            find_material_blobs(undist, self._config))
+            find_material_blobs(working, self._config))
         visible = ([b for b in blobs if b.color_id == self._color]
                    if self.track else blobs)
         annotate_blobs(canvas, visible)

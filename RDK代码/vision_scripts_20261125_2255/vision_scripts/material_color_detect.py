@@ -81,6 +81,14 @@ DEFAULT_DETECT_PARAMS = dict(
     close_kernel_px=7,          # cyqm 11×0.667
 )
 
+# 按颜色覆盖过滤参数（2026-11-17 补光灯重标时新增）：
+# 黑色杯体带镜面高光条与暗侧，凸度/extent 天然低于彩色物料（实拍
+# solidity 0.43~0.54），统一 0.55/0.28 门槛会把黑杯整体拒掉——
+# 按颜色放宽；误检由 material_modes 的亮背景环守卫兜底。
+COLOR_DETECT_PARAM_OVERRIDES = {
+    5: dict(min_solidity=0.30, min_extent=0.22),
+}
+
 
 class ColorConfigError(ValueError):
     """颜色配置或用户采样不满足要求。"""
@@ -380,6 +388,9 @@ def find_material_blobs(frame: np.ndarray, config: dict,
     blobs = []
     scale_area = scale * scale
     for color_id, raw_mask in masks.items():
+        # 按颜色覆盖过滤参数（黑色放宽 solidity/extent，见上方常量说明）
+        color_params = dict(params)
+        color_params.update(COLOR_DETECT_PARAM_OVERRIDES.get(int(color_id), {}))
         mask = cv2.morphologyEx(raw_mask, cv2.MORPH_OPEN, open_kernel)
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, close_kernel)
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL,
@@ -387,27 +398,27 @@ def find_material_blobs(frame: np.ndarray, config: dict,
         for contour in contours:
             working_area = float(cv2.contourArea(contour))
             area = working_area / scale_area
-            if not (float(params['min_area_px']) <= area
-                    <= float(params['max_area_px'])):
+            if not (float(color_params['min_area_px']) <= area
+                    <= float(color_params['max_area_px'])):
                 continue
             bx, by, bw, bh = cv2.boundingRect(contour)
             full_width, full_height = bw / scale, bh / scale
             if (min(full_width, full_height)
-                    < float(params['min_dimension_px'])
+                    < float(color_params['min_dimension_px'])
                     or max(full_width, full_height)
-                    > float(params['max_dimension_px'])):
+                    > float(color_params['max_dimension_px'])):
                 continue
             aspect = max(full_width, full_height) / max(
                 1.0, min(full_width, full_height))
-            if aspect > float(params['max_aspect_ratio']):
+            if aspect > float(color_params['max_aspect_ratio']):
                 continue
             hull_area = float(cv2.contourArea(cv2.convexHull(contour)))
             if hull_area <= 0.0:
                 continue
             solidity = working_area / hull_area
             extent = working_area / max(1.0, float(bw * bh))
-            if (solidity < float(params['min_solidity'])
-                    or extent < float(params['min_extent'])):
+            if (solidity < float(color_params['min_solidity'])
+                    or extent < float(color_params['min_extent'])):
                 continue
             moments = cv2.moments(contour)
             if abs(moments['m00']) < 1e-6:

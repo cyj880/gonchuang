@@ -8,26 +8,20 @@
 #include "imu.h"
 #include "rdk_center.h"
 #include "ring_align.h"
-#include "arm_m2006.h"
+#include "arm_zdt.h"
 #include "Encoder_RS485.h"
-#include <string.h>
 #include <stdio.h>
 
 /*
  * LCD 显示任务（1.8寸 TFT-LCD，ST7735S，128x160）
  *
- * 只显示 ODOM 里程计主页面（单页常显，已取消多页轮显）：
- *   里程计1的里程、速度、原始值、通信状态、最近命令、yaw、MaixCam 状态。
+ * 开机进入ODOM里程计主页面。
  * 顺带协议维护：帧中途超时复位 + 回传FIFO排空（校验通过的帧逐帧原样发回网页）。
  *
  * 引脚（A板）：PB3=SCK  PA7=SDA  PB9=DC  PB0=RES  PA6=CS  PI2=BL
  */
 
 #define LCD_ODOM_PERIOD_MS  100     /*ODOM主页面刷新周期：100ms*/
-
-void LCD_TogglePage(void)           /*保留接口(key_task PB2回调), 单页版无操作*/
-{
-}
 
 /* ================= ODOM 主页面 ================= */
 
@@ -55,11 +49,23 @@ static void lcd_odom_cmd_line(void)
                        (unsigned)fault.pick, (unsigned)fault.step, reason[fault.reason]);
         else
             LCD_Printf(0, 64, LCD_6X8, "no next %-13s", Motor_NoNextState());
-        /* RM故障快照: 实际角vs目标角区分"没到位"与"反馈丢失(rm_ready=0)" */
+        /* 地址7故障快照：驱动状态字、目标脉冲及通信状态。 */
         if (fault.reason == MOTOR_GRAB_FAULT_ARM)
-            LCD_Printf(0, 112, LCD_6X8, "RMa:%4d T:%4d rdy:%u ",
-                       (int)fault.rm_angle, (int)fault.rm_target,
+            LCD_Printf(0, 112, LCD_6X8, "7:%02X T:%4u rdy:%u ",
+                       (unsigned)fault.rm_status, (unsigned)fault.rm_target,
                        (unsigned)fault.rm_ready);
+    }
+    else if (c.type == CMD_ARM_POS)
+    {
+        Arm_ZDT_ManualDiag diag;
+        char status[3] = "--", position[3] = "--";
+
+        Arm_ZDT_GetManualDiag((uint16_t)c.param, &diag);
+        if (diag.status != ARM_ZDT_NO_REPLY) snprintf(status, sizeof(status), "%02X", (unsigned)diag.status);
+        if (diag.position != ARM_ZDT_NO_REPLY) snprintf(position, sizeof(position), "%02X", (unsigned)diag.position);
+        LCD_Printf(0, 64, LCD_6X8, "7 %4u S:%s F:%s TX%c ",
+                   (unsigned)c.param, status, position,
+                   diag.tx == ARM_ZDT_TX_SENT ? '+' : (diag.tx == ARM_ZDT_TX_FAILED ? '!' : '-'));
     }
     else if (*Motor_StartMessage())
         LCD_Printf(0, 64, LCD_6X8, "%-21s", Motor_StartMessage());
@@ -69,21 +75,20 @@ static void lcd_odom_cmd_line(void)
         LCD_Printf(0, 64, LCD_6X8, "c%02X %-9lu #%-2u", c.type, (unsigned long)c.param, ccnt);
 }
 
-/* CAM 行：MaixCam 链路状态（坐标已按需求去掉，只看有没有扫到码）
-   画面里没有码时显示 noQR；帧数在涨说明摄像头链路是通的 */
-static void lcd_odom_cam_line(void)
+/* RDK扫码状态与累计有效扫码次数。 */
+static void lcd_odom_qr_line(void)
 {
-    if (UART8_CamHasTarget())
+    if (RDK_Qr_HasTarget())
     {
         LCD_SetColor(LCD_CYAN);
-        LCD_Printf(0, 98, LCD_6X8, "CAM got code f=%-5u",
-                   (unsigned)UART8_CamFrames());
+        LCD_Printf(0, 98, LCD_6X8, "QR  got code f=%-5lu",
+                   (unsigned long)RDK_Qr_Frames());
     }
     else
     {
         LCD_SetColor(LCD_LGRAY);
-        LCD_Printf(0, 98, LCD_6X8, "CAM noQR     f=%-5u",
-                   (unsigned)UART8_CamFrames());
+        LCD_Printf(0, 98, LCD_6X8, "QR  noQR     f=%-5lu",
+                   (unsigned long)RDK_Qr_Frames());
     }
 }
 
@@ -172,13 +177,8 @@ static void lcd_odom_center_line(void)
     Motor_GrabGetStatus(&grab);
     if (grab.active)
     {
-        Arm_M2006_Diagnostics arm;
         static const char *const waiting[] = {"NEXT", "LIFT", "BELT", "L+B", "RM", "L+RM", "B+RM", "L+B+RM"};
         char line[22];
-        long angle10, target10;
-        Arm_M2006_GetDiagnostics(&arm);
-        angle10 = (long)(arm.angle_deg * 10.0f);
-        target10 = (long)(arm.target_deg * 10.0f);
         LCD_SetColor(grab.waiting ? LCD_YELLOW : LCD_GREEN);
         if (grab.stage == 3u)
             snprintf(line, sizeof(line), "R%u G%uS%u %s", (unsigned)grab.region, (unsigned)grab.pick, (unsigned)grab.step,
@@ -191,11 +191,11 @@ static void lcd_odom_center_line(void)
                      (unsigned)grab.step, !grab.started ? "SEND" :
                      (grab.servo ? "SERVO" : waiting[grab.waiting & 7u]));
         LCD_Printf(0, 64, LCD_6X8, "%-21s", line);
-        snprintf(line, sizeof(line), "R:%c%ld.%ld>%ld.%ld", angle10 < 0 ? '-' : '+',
-                 (angle10 < 0 ? -angle10 : angle10) / 10,
-                 (angle10 < 0 ? -angle10 : angle10) % 10, target10 / 10, target10 % 10);
+        snprintf(line, sizeof(line), "7 T:%u status:%02X",
+                 (unsigned)Arm_ZDT_Target(), (unsigned)Arm_ZDT_Status());
         LCD_Printf(0, 76, LCD_6X8, "%-21s", line);
-        snprintf(line, sizeof(line), "rpm:%6d ready:%u", (int)arm.rpm, (unsigned)arm.ready);
+        snprintf(line, sizeof(line), "ready:%u at:%u",
+                 (unsigned)Arm_ZDT_Ready(), (unsigned)Arm_ZDT_AtTarget());
         LCD_Printf(0, 86, LCD_6X8, "%-21s", line);
         if (!(grab.axes & MOTOR_GRAB_WAIT_LIFT)) snprintf(line, sizeof(line), "L:--");
         else snprintf(line, sizeof(line), "L:9F:%c T:%ld",
@@ -205,10 +205,8 @@ static void lcd_odom_center_line(void)
         else snprintf(line, sizeof(line), "B:9F:%c T:%ld",
                       grab.feedback & MOTOR_GRAB_WAIT_BELT ? 'Y' : 'N', (long)grab.belt_target);
         LCD_Printf(0, 110, LCD_6X8, "%-21s", line);
-        snprintf(line, sizeof(line), "Icmd:%6d mA", (int)arm.current_command);
-        LCD_Printf(0, 122, LCD_6X8, "%-21s", line);
-        LCD_Printf(0, 134, LCD_6X8, grab.stage == 3u ?
-                   "T1s L.3s B/R.8s     " : "L1s B2s RM1.5s       ");
+        LCD_Printf(0, 122, LCD_6X8, "%-21s", "");
+        LCD_Printf(0, 134, LCD_6X8, "%-21s", "ARM7 max 5s");
         snprintf(line, sizeof(line), "step time:%2lus", (unsigned long)(grab.elapsed_ms / 1000u));
         LCD_Printf(0, 146, LCD_6X8, "%-21s", line);
         return;
@@ -364,7 +362,7 @@ static void lcd_draw_odom(void)
     if (!RDK_Ring_Active())
     {
         LCD_Printf(0, 86, LCD_6X8, "                     ");
-        lcd_odom_cam_line();
+        lcd_odom_qr_line();
         LCD_SetColor(LCD_WHITE);
         LCD_Printf(0, 110, LCD_6X8, "pos:%-17ld", (long)Motor_RoutePos(o.enc_pos[ODOM_POS_AXIS]));
     }
@@ -391,14 +389,14 @@ static void lcd_update_odom(void)
     if (!RDK_Ring_Active())
     {
         LCD_Printf(0, 86, LCD_6X8, "                     ");
-        lcd_odom_cam_line();
+        lcd_odom_qr_line();
         LCD_SetColor(LCD_WHITE);
         LCD_Printf(0, 110, LCD_6X8, "pos:%-17ld", (long)Motor_RoutePos(o.enc_pos[ODOM_POS_AXIS]));
     }
     lcd_odom_center_line();
 }
 
-/* ================= 任务主体: 只显示 ODOM 主页面 ================= */
+/* ================= 任务主体 ================= */
 
 void LCD_Task(void *pvParameters)
 {
@@ -411,11 +409,6 @@ void LCD_Task(void *pvParameters)
     LCD_SetColor(LCD_WHITE);
 
     LCD_Clear();
-    LCD_SetColor(LCD_WHITE);
-    LCD_Printf(0, 0, LCD_8X16, "Hello");            /*上电待机画面, 首次刷新即被ODOM页覆盖*/
-    LCD_SetColor(LCD_LGRAY);
-    LCD_Printf(0, 16, LCD_6X8, "Wait UART7/UART8...");
-
     odom_next = xTaskGetTickCount() + pdMS_TO_TICKS(LCD_ODOM_PERIOD_MS);
 
     for ( ;; )
@@ -428,7 +421,7 @@ void LCD_Task(void *pvParameters)
         if (route_ready(1)) route_clear_ready(1);
         if (route_ready(2)) route_clear_ready(2);
 
-        /*—— ODOM 主页面: 骨架画一次, 之后 100ms 只刷数值行 ——*/
+        /* ODOM骨架画一次，之后每100ms刷新数值。 */
         if ((int32_t)(xTaskGetTickCount() - odom_next) >= 0)
         {
             odom_next += pdMS_TO_TICKS(LCD_ODOM_PERIOD_MS);

@@ -62,6 +62,12 @@ uint8_t RDK_GrabTakeReport(RDK_GrabReport *out); /* 读清；首个匹配READY�
 void RDK_GrabPeek(uint8_t *ack_seen, RDK_GrabReport *out); /* 只读；无报告state=0xFF */
 uint8_t RDK_GrabActive(void);               /*夹取接收通道是否打开*/
 uint8_t RDK_Center_SendGrabColor(uint8_t color); /*AA55 10 02 03 COLOR：第一件夹取颜色1~6，非法返回0*/
+#define RDK_QR_DIGITS 12u
+void RDK_Qr_Start(void); /* 模式06，开启接收后立即发送，未收到有效结果则每300ms重发。 */
+void RDK_Qr_Stop(void); /* 关闭扫码会话并切回模式0 */
+uint8_t RDK_Qr_Take(uint8_t digits[RDK_QR_DIGITS]); /* 首个有效结果读清 */
+uint8_t RDK_Qr_HasTarget(void); /* 最近300ms收到有效扫码结果 */
+uint32_t RDK_Qr_Frames(void);
 void RDK_Center_Poll(void);
 uint8_t RDK_VisionWaitingFirst(void); /*模式1/4/5首个有效回包前每500ms重发，退出取消。*/
 uint8_t RDK_CenterValid(void);

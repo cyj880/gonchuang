@@ -32,7 +32,7 @@
   .sep{width:1px;height:20px;background:#40566e;margin:0 2px;}
   main{flex:1;display:flex;min-height:0;}
   #canvasWrap{flex:1;position:relative;min-width:0;background:#e5e8ee;}
-  #map{position:absolute;inset:0;width:100%;height:100%;display:block;cursor:grab;}
+  #map{position:absolute;inset:0;width:100%;height:100%;display:block;cursor:grab;touch-action:none;}
   #map.mode-nogo{cursor:crosshair;}
   #map.panning{cursor:grabbing;}
   aside{
@@ -108,7 +108,15 @@
   .radio-grp button.on{background:var(--pri);color:#fff;}
   @media (max-width:920px){
     main{flex-direction:column;}
-    aside{width:auto;max-height:46vh;border-left:none;border-top:1px solid var(--line);}
+    aside{width:auto;max-height:48vh;border-left:none;border-top:1px solid var(--line);}
+  }
+  @media (max-width:620px){
+    header{padding:6px 8px;gap:6px;}
+    header h1{font-size:13px;}
+    header .sub{display:none;}
+    aside{max-height:52vh;padding:8px;gap:8px;}
+    .btn{padding:8px 12px;}
+    .mode-btn{padding:6px 10px;}
   }
 </style>
 </head>
@@ -124,6 +132,8 @@
   <label><input type="checkbox" id="chkAxis" checked> 坐标轴</label>
   <label><input type="checkbox" id="chkDim" checked> 标注</label>
   <button class="mode-btn" id="btnFit">⤢ 复位视图</button>
+  <button class="mode-btn" id="btnZoomIn" title="放大">🔍＋</button>
+  <button class="mode-btn" id="btnZoomOut" title="缩小">🔍－</button>
 </header>
 
 <main>
@@ -152,6 +162,40 @@
         <button class="btn mini green" id="btnDebugStart2" disabled title="先发送第二批并等待STM32回传完成">▶ 启动第二批</button>
         <button class="btn mini" id="btnDebugStartBoth" disabled title="两批上传完成后，将所选陀螺仪当前朝向记为yaw零点，再依次运行两批">▶ 连续跑两批</button>
       </div>
+
+      <section>
+        <h2>📡 串口 / ZigBee</h2>
+        <div class="row">
+          <select id="baud">
+            <option>9600</option><option>19200</option><option>38400</option>
+            <option>57600</option><option selected>115200</option><option>230400</option>
+          </select>
+          <button class="btn primary" id="btnSerial">🔌 连接串口</button>
+          <button class="btn" id="btnSerialOff">断开</button>
+        </div>
+        <div class="stat" id="serialStat">未连接</div>
+        <div class="row" style="margin-top:6px;">
+          <input type="text" id="sendText" placeholder="要发送的内容">
+          <button class="btn" id="btnSend">发送</button>
+        </div>
+        <div class="row">
+          <label class="chk"><input type="checkbox" id="sendHex"> HEX发送</label>
+          <label class="chk"><input type="checkbox" id="sendCRLF" checked> 加\r\n</label>
+          <label class="chk"><input type="checkbox" id="recvHex"> HEX显示</label>
+          <label class="chk"><input type="checkbox" id="autoScroll" checked> 自动滚动</label>
+          <button class="btn mini" id="btnClearLog">清空</button>
+        </div>
+        <div class="log" id="log"><div class="sys">[系统] 串口日志就绪。ZigBee 模块请经 USB 转 TTL 接入电脑（手机加 OTG 线同样可用）。</div></div>
+        <div class="hint">电脑 Chrome / Edge 走 Web Serial；手机 Chrome 自动走 WebUSB。收发协议确定后在此扩展。</div>
+      </section>
+      <div class="param"><label class="name" for="missionMode">比赛流程</label><select id="missionMode" style="flex:1"><option value="default">常规两批</option><option value="custom">自定义任务</option></select></div>
+      <div id="missionEditor" hidden>
+        <div class="row">第一批 <button class="btn mini" id="missionAdd1">增加任务</button></div>
+        <div id="missionRows1"></div>
+        <div class="row">第二批（可留空） <button class="btn mini" id="missionAdd2">增加任务</button></div>
+        <div id="missionRows2"></div>
+        <div class="hint">环上取料按当批扫码环号，依次装入 A/B/C 槽。自定义路线使用已标定通道。</div>
+      </div>
       <div class="param"><span class="name">车体包络</span><input type="range" id="pRadius" min="30" max="200" step="10" value="50"><span class="val" id="pRadiusV">50</span></div>
       <div id="routeInfo">尚未规划。第一批：启停区→扫码区→原料区→粗加工区→暂存区
 第二批：暂存区→原料区→粗加工区→暂存区→回启停区（经右上角/右下角斜插，不经过45°点）</div>
@@ -178,6 +222,15 @@
     </section>
 
     <section>
+      <h2>🔄 站点身份互换 <span class="cnt">互换后检查到站标定</span></h2>
+      <div class="param"><span class="name">扫码区放</span><select id="roleSelQr" style="flex:1;"></select></div>
+      <div class="param"><span class="name">原料区放</span><select id="roleSelRaw" style="flex:1;"></select></div>
+      <div class="param"><span class="name">粗加工区放</span><select id="roleSelRough" style="flex:1;"></select></div>
+      <div class="param"><span class="name">暂存区放</span><select id="roleSelStorage" style="flex:1;"></select></div>
+      <div class="hint">把某个身份换到别的位置时，原占用身份自动对调到本位置（两两互换）。切换后地图设施图形、两批路线、发送给 STM32 的坐标与作业站标记全部按新身份生成。互换后使用已标定通道规划，新的到站位置仍需实车验证视觉对位。</div>
+    </section>
+
+    <section>
       <h2>🚫 禁行区（含障碍标记） <span class="cnt" id="nogoCnt">0 格</span></h2>
       <div class="row">
         <button class="btn mini" id="btnNogoMode">🚫 涂格（工具栏也可开）</button>
@@ -185,32 +238,6 @@
         <button class="btn mini danger" id="btnNogoClear">清除禁行</button>
       </div>
       <div class="hint">按当前网格涂格；同一格再按一次确认删除（防误触）。比赛障碍（φ50×100 黑圆柱）直接涂它所在的格——碰撞检查与之前的障碍物功能完全一致；也可标记现场临时封路，与 STM32 禁行模式对应。</div>
-    </section>
-
-    <section>
-      <h2>📡 串口 / ZigBee</h2>
-      <div class="row">
-        <select id="baud">
-          <option>9600</option><option>19200</option><option>38400</option>
-          <option>57600</option><option selected>115200</option><option>230400</option>
-        </select>
-        <button class="btn primary" id="btnSerial">🔌 连接串口</button>
-        <button class="btn" id="btnSerialOff">断开</button>
-      </div>
-      <div class="stat" id="serialStat">未连接</div>
-      <div class="row" style="margin-top:6px;">
-        <input type="text" id="sendText" placeholder="要发送的内容">
-        <button class="btn" id="btnSend">发送</button>
-      </div>
-      <div class="row">
-        <label class="chk"><input type="checkbox" id="sendHex"> HEX发送</label>
-        <label class="chk"><input type="checkbox" id="sendCRLF" checked> 加\r\n</label>
-        <label class="chk"><input type="checkbox" id="recvHex"> HEX显示</label>
-        <label class="chk"><input type="checkbox" id="autoScroll" checked> 自动滚动</label>
-        <button class="btn mini" id="btnClearLog">清空</button>
-      </div>
-      <div class="log" id="log"><div class="sys">[系统] 串口日志就绪。ZigBee 模块请经 USB 转 TTL 接入电脑。</div></div>
-      <div class="hint">需 Chrome / Edge 浏览器（Web Serial API）。收发协议确定后在此扩展。</div>
     </section>
 
     <section>
@@ -276,24 +303,107 @@ const DISC_HOLES = DISC_ANGLES.map(a=>({
   y: TURNTABLE.y + 100*Math.sin(a*Math.PI/180),
 }));
 
-/* ===== 现场标定：原料区/二维码板随机位置联动（1100~1300，默认1200=范围正中） =====
-   输入现场实际位置 -> 点位/地图/路线自动联动; 偏离中线时连线按坐标直达(微斜为用户许可例外,无辅助拐点) */
-function applyField(){
-  const fx=state.field.rawX, fy=2400-state.field.qrY;   /* 输入/发送=左下原点Y向上；内部绘制=Y向下，此处换算 */
-  for(const n of NODES){
-    if(n.key==='raw') n.x=fx;             /* 取料站位 X 跟随转盘中心 */
-    if(n.key==='qr')  n.y=fy;             /* 扫码站位 Y 跟随二维码板(内部Y) */
+/* ===== 现场标定 + 站点身份布局(2026-11-20) =====
+   输入现场实际位置 -> 设施/站位/路线联动; 偏离中线时连线按坐标直达(微斜为用户许可例外,无辅助拐点)。
+   身份-位置映射 state.roles: 四个身份(扫码/原料/粗加工/暂存)可互换位置, 设施图形/站位/标定作用点全部跟随。 */
+function applyField(){ layoutFacility(); }
+
+/* 位置节点的场外方向(内部坐标Y向下): raw=顶部 qr=右墙 rough=底部 storage=左墙 */
+const NODE_OUT  = {raw:{dx:0,dy:-1}, qr:{dx:1,dy:0}, rough:{dx:0,dy:1}, storage:{dx:-1,dy:0}};
+const ROLE_HOME = {'扫码区':'qr', '原料区':'raw', '粗加工区':'rough', '暂存区':'storage'};   /* 默认归属(兜底) */
+const ROLE_SLOT_NAMES = {qr:'扫码区位', raw:'原料区位', rough:'粗加工区位', storage:'暂存区位'};
+const ROLE_SEL = {Qr:'扫码区', Raw:'原料区', Rough:'粗加工区', Storage:'暂存区'};            /* select后缀→身份 */
+function keyOfRole(role){
+  for(const k in state.roles) if(state.roles[k]===role) return k;
+  return ROLE_HOME[role];
+}
+function layoutFacility(){
+  const fx=state.field.rawX, fy=2400-state.field.qrY;   /* 输入/发送=左下原点Y向上; 内部绘制=Y向下 */
+  /* --- 四个站位节点: 回位置默认值, 再按身份套现场标定 --- */
+  const HOME_POS = {qr:{x:2000,y:1200}, raw:{x:1200,y:500}, rough:{x:1200,y:2000}, storage:{x:400,y:1200}};
+  for(const k of ['qr','raw','rough','storage']){
+    const n=NODES[NODE_IX[k]], p=HOME_POS[k], out=NODE_OUT[k], role=state.roles[k];
+    let x=p.x, y=p.y;
+    if(role==='原料区' && out.dy!==0) x=fx;              /* 转盘在顶/底边: 取料站位X=转盘中心X */
+    if(role==='扫码区' && out.dx!==0) y=fy;              /* 码板在左/右墙: 扫码站位Y=码板中心Y */
+    n.x=x; n.y=y; STATION[k].x=x; STATION[k].y=y;
   }
-  STATION.raw.x = fx;
-  STATION.qr.y  = fy;
-  TURNTABLE.x   = fx;                     /* 转盘画到实际位置 */
-  QR_BAND.y0    = fy-100;                 /* 二维码识别带随板移动(高200) */
-  QR_BAND.y1    = fy+100;
-  DISC_HOLES.forEach((h,i)=>{             /* 物料位随转盘 */
+  /* --- 转盘组: 原料区身份节点 + 场外400 --- */
+  {
+    const n=NODES[NODE_IX[keyOfRole('原料区')]], out=NODE_OUT[keyOfRole('原料区')];
+    TURNTABLE.x = n.x + out.dx*400;
+    TURNTABLE.y = n.y + out.dy*400;
+    if(out.dy!==0) TURNTABLE.x = fx;                     /* 顶/底边: 圆心X=标定值 */
+  }
+  /* --- 二维码识别带: 扫码区身份节点 + 场外280~400(宽200) --- */
+  {
+    const k=keyOfRole('扫码区'), n=NODES[NODE_IX[k]], out=NODE_OUT[k];
+    const qax=n.x+out.dx*280, qbx=n.x+out.dx*400, qay=n.y+out.dy*280, qby=n.y+out.dy*400;
+    QR_BAND.x0=Math.min(qax,qbx); QR_BAND.x1=Math.max(qax,qbx);
+    QR_BAND.y0=Math.min(qay,qby); QR_BAND.y1=Math.max(qay,qby);
+    if(out.dx!==0){ QR_BAND.y0=n.y-100; QR_BAND.y1=n.y+100; }
+    else          { QR_BAND.x0=n.x-100; QR_BAND.x1=n.x+100; }
+  }
+  /* --- 粗加工平台+环组(环距150, 排向随边): 粗加工区身份节点 + 场外250~400 --- */
+  {
+    const k=keyOfRole('粗加工区'), n=NODES[NODE_IX[k]], out=NODE_OUT[k];
+    if(out.dy!==0){
+      ROUGH_RECT.x0=n.x-290; ROUGH_RECT.x1=n.x+290;
+      ROUGH_RECT.y0=Math.min(n.y+out.dy*250,n.y+out.dy*400);
+      ROUGH_RECT.y1=Math.max(n.y+out.dy*250,n.y+out.dy*400);
+      ROUGH_RINGS[0].x=n.x+150; ROUGH_RINGS[1].x=n.x; ROUGH_RINGS[2].x=n.x-150;
+      ROUGH_RINGS.forEach(r=>r.y=n.y+out.dy*325);
+    }else{
+      ROUGH_RECT.x0=Math.min(n.x+out.dx*250,n.x+out.dx*400);
+      ROUGH_RECT.x1=Math.max(n.x+out.dx*250,n.x+out.dx*400);
+      ROUGH_RECT.y0=n.y-290; ROUGH_RECT.y1=n.y+290;
+      ROUGH_RINGS[0].x=n.x+out.dx*325; ROUGH_RINGS[1].x=n.x+out.dx*325; ROUGH_RINGS[2].x=n.x+out.dx*325;
+      ROUGH_RINGS[0].y=n.y+150; ROUGH_RINGS[1].y=n.y; ROUGH_RINGS[2].y=n.y-150;
+    }
+  }
+  /* --- 暂存平台+环组(环距150, 排向随边): 暂存区身份节点 + 场外250~400 --- */
+  {
+    const k=keyOfRole('暂存区'), n=NODES[NODE_IX[k]], out=NODE_OUT[k];
+    if(out.dx!==0){
+      STORAGE_RECT.x0=Math.min(n.x+out.dx*250,n.x+out.dx*400);
+      STORAGE_RECT.x1=Math.max(n.x+out.dx*250,n.x+out.dx*400);
+      STORAGE_RECT.y0=n.y-290; STORAGE_RECT.y1=n.y+290;
+      STORAGE_RINGS[0].x=n.x+out.dx*325; STORAGE_RINGS[1].x=n.x+out.dx*325; STORAGE_RINGS[2].x=n.x+out.dx*325;
+      STORAGE_RINGS[0].y=n.y+150; STORAGE_RINGS[1].y=n.y; STORAGE_RINGS[2].y=n.y-150;
+    }else{
+      STORAGE_RECT.x0=n.x-290; STORAGE_RECT.x1=n.x+290;
+      STORAGE_RECT.y0=Math.min(n.y+out.dy*250,n.y+out.dy*400);
+      STORAGE_RECT.y1=Math.max(n.y+out.dy*250,n.y+out.dy*400);
+      STORAGE_RINGS[0].y=n.y+out.dy*325; STORAGE_RINGS[1].y=n.y+out.dy*325; STORAGE_RINGS[2].y=n.y+out.dy*325;
+      STORAGE_RINGS[0].x=n.x-150; STORAGE_RINGS[1].x=n.x; STORAGE_RINGS[2].x=n.x+150;
+    }
+  }
+  /* --- 转盘物料位随转盘 --- */
+  DISC_HOLES.forEach((h,i)=>{
     const a=DISC_ANGLES[i]*Math.PI/180;
     h.x = TURNTABLE.x + 100*Math.cos(a);
     h.y = TURNTABLE.y + 100*Math.sin(a);
   });
+}
+/* 身份换位: 占用者自动对调到本身份原位置(两两互换); 全链路刷新 */
+function setRole(role, newKey){
+  const curKey=keyOfRole(role);
+  if(curKey===newKey) return;
+  const other=state.roles[newKey];
+  state.roles[newKey]=role;
+  state.roles[curKey]=other;
+  layoutFacility(); refreshRoleUI(); replan(); draw(); saveLocal();
+}
+function refreshRoleUI(){
+  for(const suf in ROLE_SEL){
+    const sel=$('roleSel'+suf);
+    if(!sel) continue;
+    if(!sel.options.length)
+      for(const k of ['qr','raw','rough','storage']){
+        const op=document.createElement('option'); op.value=k; op.textContent=ROLE_SLOT_NAMES[k]; sel.appendChild(op);
+      }
+    sel.value=keyOfRole(ROLE_SEL[suf]);
+  }
 }
 
 /* ================= 全局状态 ================= */
@@ -313,7 +423,8 @@ const state = {
   debugStartSent: {1:false, 2:false},
   txEndHeading: {},             // 每批发送后的结束朝向（0上1右2下3左，下一批承接）
   routeErrors: {1:null, 2:null},
-  field: {rawX:1200, qrY:1200}, // 现场标定：原料区中心X / 二维码板中心Y（1100~1300随机，默认1200=正中）
+  field: {rawX:1200, qrY:1200}, // 现场标定：转盘中心X / 二维码板中心Y（1100~1300随机，默认1200=正中）
+  roles: {qr:'扫码区', raw:'原料区', rough:'粗加工区', storage:'暂存区'}, // 位置key→站点身份(2026-11-20, 互换下拉框数据源)
   showGrid:false, showAxis:true, showDim:true,
   nogoPending: -1,          // 待确认删除的禁行格（防误触）
   nogoPendingTick: 0,
@@ -528,16 +639,39 @@ const EDGES = [
    代价 = 距离 + 0.5mm×转弯数：总长相同的路径自动选转弯更少的
    （如 启停区1 回程顶部被封时，走 暂存区→扫码区→右上角 比经 中心点→原料区 少转一次弯） */
 const TURN_EPS = 0.5;
+/* 物理点对与车端 debug_rules[] 同步，单独列出每个方向。 */
+const CALIBRATED_LINKS = {
+  start1:['diagRU'],
+  start2:['diagRD'],
+  cornerRU:['start1', 'qr', 'raw', 'cornerRD', 'cornerLU'],
+  cornerRD:['start2', 'qr', 'cornerRU', 'cornerLD', 'rough'],
+  diagRU:['qr', 'raw'],
+  diagRD:['qr', 'rough', 'cornerLD'],
+  qr:['cornerRU', 'center', 'storage', 'cornerRD'],
+  center:['raw', 'storage', 'qr', 'rough'],
+  raw:['rough', 'center', 'cornerLU', 'cornerRU'],
+  rough:['cornerLD', 'center', 'cornerRD'],
+  cornerLD:['storage', 'cornerRD', 'rough'],
+  storage:['cornerLU', 'qr', 'cornerLD', 'center'],
+  cornerLU:['raw', 'cornerRU', 'cornerLD', 'storage'],
+};
+const calibratedEdge=(a,b)=>CALIBRATED_LINKS[a]?.includes(b)===true;
+const calibratedGraph=Object.entries(CALIBRATED_LINKS).flatMap(([a,next])=>next.map(b=>({
+  a,b,oneWay:true,pen:a==='center'||b==='center'?300:0,
+})));
 function edgeDirId(A,B){ const dx=B.x-A.x, dy=B.y-A.y; return Math.abs(dy)>=Math.abs(dx)?(dy>=0?0:1):(dx>=0?3:2); } // 0上1下2左3右
-function graphRoute(fromKey,toKey,excludeKeys){
+function graphRoute(fromKey,toKey,excludeKeys,calibrated=false){
   buildOccupy();
   const N=NODES.length;
   const adj=Array.from({length:N},()=>[]);
-  EDGES.forEach(E=>{
+  (calibrated?calibratedGraph:EDGES).forEach(E=>{
     const ai=NODE_IX[E.a], bi=NODE_IX[E.b];
     const A=NODES[ai], B=NODES[bi];
     if(!losClear(A.x,A.y,B.x,B.y)) return;              // 通道被禁行格/障碍封死
-    const w=Math.hypot(B.x-A.x, B.y-A.y)+(E.pen||0);
+    // 横向进入斜插前的右角，可用一次90°转到已标定的斜插航向。
+    const returnCorner=toKey==='start2'?'cornerRD':toKey==='start1'?'cornerRU':null;
+    const returnPenalty=calibrated && E.b===returnCorner && A.x===B.x ? 2400 : 0;
+    const w=Math.hypot(B.x-A.x, B.y-A.y)+(E.pen||0)+returnPenalty;
     adj[ai].push({v:bi, w, d:edgeDirId(A,B)});
     if(!E.oneWay) adj[bi].push({v:ai, w, d:edgeDirId(B,A)});   // oneWay:45°边只允许 启停区→45°点
   });
@@ -727,6 +861,89 @@ function describeRoute(route,segBounds){
   }
   return out;
 }
+const MISSION_TASKS = {
+  scan: ['扫码区','扫码'],
+  raw: ['原料区','原料区取料'],
+  roughCycle: ['粗加工区','粗加工区放料并取回'],
+  roughPick: ['粗加工区','粗加工区只取料',0x26],
+  storagePick: ['暂存区','暂存区只取料',0x26],
+  roughPlace: ['粗加工区','粗加工区只放料',0x27],
+  storagePlace: ['暂存区','暂存区只放料',0x27],
+  stack: ['暂存区','暂存区码垛'],
+  park: [null,'回启停区'],
+};
+const missionSteps=[null,['scan','raw','roughCycle','storagePlace'],['raw','roughCycle','stack','park']];
+const missionIsCustom=()=>$('missionMode').value==='custom';
+const layoutIsSwapped=()=>Object.keys(ROLE_HOME).some(role=>keyOfRole(role)!==ROLE_HOME[role]);
+
+function validateMission(batch){
+  let scanned=false;
+  for(let b=1;b<=batch;b++){
+    let loaded=false;
+    for(const [i,id] of missionSteps[b].entries()){
+      if(id==='scan') scanned=true;
+      else if(['raw','roughPick','storagePick'].includes(id)){
+        if(!scanned) return '取料前要先安排扫码';
+        if(loaded) return '车上已有物料，须先放料再取下一批';
+        loaded=true;
+      }else if(['roughCycle','roughPlace','storagePlace','stack'].includes(id)){
+        if(!loaded) return '放料前要先安排当批取料';
+        if(id==='stack' && (b!==2 || !missionSteps[1].includes('storagePlace')))
+          return '第二批码垛需要第一批先在暂存区放料';
+        loaded=id==='roughCycle';
+      }else if(id==='park' && (i!==missionSteps[b].length-1 || (b===1 && missionSteps[2].length && batch===2)))
+        return '回启停区须为最后一项任务';
+    }
+    if(loaded && b<batch) return '第二批取料前需要放下第一批物料';
+  }
+  return null;
+}
+function planMission(){
+  $('missionEditor').hidden=!missionIsCustom();
+  if(missionIsCustom()) for(const batch of [1,2]){
+    const host=$('missionRows'+batch), steps=missionSteps[batch];
+    host.replaceChildren();
+    steps.forEach((id,index)=>{
+      const row=document.createElement('div');
+      row.className='row';
+      const select=document.createElement('select');
+      select.style.flex='1';
+      select.setAttribute('aria-label','第'+batch+'批第'+(index+1)+'项');
+      for(const [value,task] of Object.entries(MISSION_TASKS)){
+        if(value==='stack' && batch===1) continue;
+        const option=document.createElement('option');
+        option.value=value;
+        option.textContent=task[1];
+        select.append(option);
+      }
+      select.value=id;
+      select.onchange=()=>{steps[index]=select.value; planMission();};
+      row.append(select);
+      for(const [label,offset] of [['上移',-1],['下移',1],['删除',0]]){
+        const btn=document.createElement('button');
+        btn.className='btn mini';
+        btn.textContent=label;
+        const target=index+offset;
+        btn.disabled=target<0 || target>=steps.length;
+        btn.onclick=()=>{
+          if(offset) [steps[index],steps[target]]=[steps[target],steps[index]];
+          else steps.splice(index,1);
+          planMission();
+        };
+        row.append(btn);
+      }
+      host.append(row);
+    });
+  }
+  planBatch(1);
+  planBatch(2);
+}
+$('missionMode').addEventListener('change',planMission);
+for(const batch of [1,2]) $('missionAdd'+batch).onclick=()=>{
+  missionSteps[batch].push(batch===1?'scan':'raw');
+  planMission();
+};
+
 function planBatch(batch){
   buildOccupy();
   state.rxBoards[batch]=null; state.txFrames[batch]=0;
@@ -734,9 +951,31 @@ function planBatch(batch){
   delete state.txEndHeading[batch];
   const startName='启停区'+state.routeStart;
   const startKey='start'+state.routeStart;
-  let seq, names;
+  let seq,names,jobs;
+  const custom=missionIsCustom(), calibrated=custom||layoutIsSwapped();
   if(batch===1){
-    seq=[startKey,'qr','raw','rough','storage'];
+    state.rxBoards[2]=null;
+    state.routes.b2=null;
+  }
+  if(custom && (batch===1 || state.routes.b1)){
+    const steps=missionSteps[batch];
+    const error=!steps.length ? (batch===1?'请填写第一批任务':'第二批未设置') : validateMission(batch);
+    if(error){ showPlanError(batch,error); return; }
+    const from=batch===1?{key:startKey,stop:startName}:state.routes.b1.handoff;
+    jobs=steps.map(id=>{
+      const [role,label,cmd]=MISSION_TASKS[id];
+      const job=role?{name:label,cmd:cmd||1}:null;
+      return {key:role?keyOfRole(role):startKey,stop:role||startName,job};
+    });
+    jobs.unshift({key:from.key,stop:from.stop});
+    seq=jobs.map(job=>job.key);
+    names=jobs.map(job=>job.stop);
+    if(seq.some((key,i)=>key===seq[i-1])){
+      showPlanError(batch,'相邻任务不能重复同一站点'); return;
+    }
+  }else if(batch===1){
+    /* 任务按固定身份顺序访问其当前位置(2026-11-20): 设施互换后自动重排 */
+    seq=[startKey, keyOfRole('扫码区'), keyOfRole('原料区'), keyOfRole('粗加工区'), keyOfRole('暂存区')];
     names=[startName,'扫码区','原料区','粗加工区','暂存区'];
   }else{
     if(!state.routes.b1){
@@ -744,8 +983,8 @@ function planBatch(batch){
       showRoute(batch,'NO PATH（第一批未规划或未成功，暂存区站位未知）',null);
       updateRouteSendButtons(); return;
     }
-    // 第二批末段回启停区:经 右上角/右下角 斜插回停区(不经过45°点)
-    seq=['storage','raw','rough','storage',startKey];
+    // 第二批末段回启停区:经 右上角/右下角 斜插回停区(不经过45°点); 站位按身份当前位置
+    seq=[keyOfRole('暂存区'), keyOfRole('原料区'), keyOfRole('粗加工区'), keyOfRole('暂存区'), startKey];
     names=['暂存区','原料区','粗加工区','暂存区',startName];
   }
   const marks=[], segBounds=[];
@@ -754,11 +993,56 @@ function planBatch(batch){
     const ex = (batch===1 && i===0)
       ? [state.routeStart===1 ? 'diagRD' : 'diagRU']   // 出发段只禁另一侧45°点
       : ['diagRU','diagRD'];
-    const g=graphRoute(seq[i],seq[i+1],ex);
+    let g=graphRoute(seq[i],seq[i+1],ex,calibrated);
+    // 2026-11-19 启停区2出发段绕行优化: 右侧竖直通道被封时, 优先
+    // 右下角45度→粗加工区(逆时针转90°后退进入, 维护到粗加工区270°姿态)→中心点→扫码区;
+    // 仅当强制链逐段畅通(losClear含车体包络/禁行格)且总长更短才采用,
+    // 无障碍时默认最短路更短自动不切换, 强制链任一段被封也回退默认。
+    if(!calibrated && batch===1 && i===0 && state.routeStart===2 && g){
+      const chain=['start2','diagRD', keyOfRole('粗加工区'), 'center', keyOfRole('扫码区')]; /* 终点/途经按身份当前位置(2026-11-20) */
+      let ok=true, dlen=0;
+      for(let k=0;k<chain.length-1;k++){
+        const A=NODES[NODE_IX[chain[k]]], B=NODES[NODE_IX[chain[k+1]]];
+        if(!losClear(A.x,A.y,B.x,B.y)){ ok=false; break; }
+        dlen+=Math.hypot(B.x-A.x,B.y-A.y);
+      }
+      if(ok && dlen<g.len) g={nodes:chain.map(k=>NODE_IX[k]), len:dlen};
+    }
+    // 2026-11-21 回程段(身份在底部/右侧时): 加经右下角→右上角→斜插候选, 比绕左上角
+    // 外圈少2次转向且更短; 默认布局暂存位在左墙, 该链对角穿黄区 losClear 不过自动不切换。
+    if(!calibrated && batch===2 && seq[i]===keyOfRole('暂存区') && seq[i+1]===startKey && g){
+      const chain3=[seq[i],'cornerRD','cornerRU',startKey];
+      let ok3=true, dlen3=0;
+      for(let k=0;k<chain3.length-1;k++){
+        const A=NODES[NODE_IX[chain3[k]]], B=NODES[NODE_IX[chain3[k+1]]];
+        if(!losClear(A.x,A.y,B.x,B.y)){ ok3=false; break; }
+        dlen3+=Math.hypot(B.x-A.x,B.y-A.y);
+      }
+      if(ok3 && dlen3<g.len) g={nodes:chain3.map(k=>NODE_IX[k]), len:dlen3};
+    }
+    // 2026-11-21 原料身份→粗加工身份段: 优先经 右下角→右下角45度(直下后横向, 车头270°
+    // 倒车进粗加工, 比经中心点少一次到站转向); 逐段losClear畅通且总长不大于默认路才采用:
+    // 默认布局原料→粗加工直达1600mm < 强制链1700mm 自动不切换, 原料↔扫码互换后强制链
+    // 1600mm < 默认经中心1900mm(含中心惩罚) 自动切换; 两批同段同规则。
+    if(!calibrated && seq[i]===keyOfRole('原料区') && seq[i+1]===keyOfRole('粗加工区') && g){
+      /* 两段版(经右下角直接横移, 全标定且通常更短)与三段版(经右下角45度)取优 */
+      const chains2=[[seq[i],'cornerRD',seq[i+1]],[seq[i],'cornerRD','diagRD',seq[i+1]]];
+      let best=null, blen=Infinity;
+      for(const c of chains2){
+        let ok=true, d=0;
+        for(let k=0;k<c.length-1;k++){
+          const A=NODES[NODE_IX[c[k]]], B=NODES[NODE_IX[c[k+1]]];
+          if(!losClear(A.x,A.y,B.x,B.y)){ ok=false; break; }
+          d+=Math.hypot(B.x-A.x,B.y-A.y);
+        }
+        if(ok && d<blen){ best=c; blen=d; }
+      }
+      if(best && blen<=g.len) g={nodes:best.map(k=>NODE_IX[k]), len:blen};
+    }
     if(!g){
       state.routes[batch===1?'b1':'b2']=null;   // 清掉旧路线,避免误导
       state.routeErrors[batch]='NO PATH';
-      showRoute(batch,`NO PATH（第 ${i+1} 段 ${names[i]}→${names[i+1]}：通道被禁行格封死）`,null);
+      showRoute(batch,`NO PATH（第 ${i+1} 段 ${names[i]}→${names[i+1]}：${calibrated?"没有畅通且已标定的通道":"通道被禁行格封死"}）`,null);
       updateRouteSendButtons(); draw(); return;
     }
     const A=NODES[NODE_IX[seq[i]]], B=NODES[NODE_IX[seq[i+1]]];
@@ -768,13 +1052,15 @@ function planBatch(batch){
     segBounds.push({len:g.len, via:g.nodes.slice(1,-1).map(ix=>NODES[ix].name), diag, dir});
     // 段内关键点=站点+实际拐点;同一直线上的非任务途经点剔除(如 左上角→右上角 直线上的原料区)
     const segMarks=g.nodes.map((ix,k)=>({
-      x:NODES[ix].x, y:NODES[ix].y, name:NODES[ix].name,
+      x:NODES[ix].x, y:NODES[ix].y, name:NODES[ix].name, key:NODES[ix].key,
       stop:(k===0)?names[i]:(k===g.nodes.length-1?names[i+1]:null),
+      job:jobs && k===g.nodes.length-1 ? jobs[i+1].job : undefined,
     }));
     const segSimp=[segMarks[0]];
     for(let k=1;k<segMarks.length-1;k++){
       const a=segSimp[segSimp.length-1], m=segMarks[k], b=segMarks[k+1];
-      if(!m.stop && m.name.indexOf('45度')<0 && onLineSeg(a,b,m)) continue;
+      if(!m.stop && m.name.indexOf('45度')<0 && onLineSeg(a,b,m) &&
+         (!calibrated || calibratedEdge(a.key,b.key))) continue;
       segSimp.push(m);
     }
     if(segMarks.length>1) segSimp.push(segMarks[segMarks.length-1]);
@@ -786,7 +1072,12 @@ function planBatch(batch){
   }
   const route={pts:marks, marks, handoff:marks[marks.length-1], stops:names,
                hasDiag: marks.some(m=>m.name==='右上角45度'||m.name==='右下角45度')};
-  route.chain=cmdChain(marks,batch===1?'下':state.routes.b1.chain.endHeading);
+  route.startHeading=batch===1?HEAD_IX['下']:state.routes.b1.chain.endHeading;
+  route.custom=calibrated;
+  route.chain=cmdChain(marks,route.startHeading,calibrated);
+  if(calibrated && route.chain.runs.length>32){
+    showPlanError(batch,'每批最多上传32段，请减少任务或拆成两批'); return;
+  }
   state.routeErrors[batch]=route.chain.error;
   if(route.chain.error){
     state.routes[batch===1?'b1':'b2']=null;
@@ -799,6 +1090,13 @@ function planBatch(batch){
   showRoute(batch,describeRoute(route,segBounds),route);
   updateRouteSendButtons();
   draw(); saveLocal();
+}
+function showPlanError(batch,message){
+  state.routes[batch===1?'b1':'b2']=null;
+  state.routeErrors[batch]=message;
+  showRoute(batch,message,null);
+  updateRouteSendButtons();
+  draw();
 }
 function showRoute(batch,text,route){
   const tag=batch===1?'【第一批 · 黄】':'【第二批 · 绿】';
@@ -851,8 +1149,19 @@ const STATION_WORK={
   '粗加工区':{yaw:270, name:'放置预留'},
   '暂存区':{yaw:0, name:'放置预留'},
 };
-function cmdChain(marks, startHeading){
-  const runs=dirRuns(marks);
+/* ===== 站点作业航向表(2026-11-21): 按"位置×身份"查, 互换后到站对准随位置变化 =====
+   位置编号(默认布局): 原料位=1 暂存位=2 粗加工位=3 扫码位=4。
+   非扫码身份: 位置1→90° 位置2→0° 位置3→270° 位置4→180°;
+   扫码区身份: 各位置再+180°(位置4→0° 位置1→270° 位置2→180° 位置3→90°)。 */
+function stationYawAt(key, role){
+  const POS={raw:1, storage:2, rough:3, qr:4};
+  const base={1:90, 2:0, 3:270, 4:180};
+  let yaw=base[POS[key]];
+  if(role==='扫码区') yaw=(yaw+180)%360;
+  return yaw;
+}
+function cmdChain(marks, startHeading, calibrated=false){
+  const runs=dirRuns(marks,calibrated);
   const start=(typeof startHeading==='number')?startHeading:HEAD_IX[startHeading];
   const turnName=code=>code===3?'顺时针转90度':'逆时针转90度';
   const compare=(a,b)=>a.changes-b.changes || a.turns-b.turns;
@@ -866,19 +1175,35 @@ function cmdChain(marks, startHeading){
         ? [{heading:prev.heading,code:rel===0?1:2,move:rel===0?'前进':'后退',change:0}]
         : [{heading:md,code:rel===1?3:4,move:'前进',change:0},
            {heading:(md+2)%4,code:rel===1?4:3,move:'后退',change:1}];
-      for(const choice of choices){
+      /* 2026-11-19: 右下角45度→粗加工区绕行段固定"逆时针转90°后退"进入,
+         使得到粗加工区时车头保持270°(到粗加工区姿态规则); 其余段不受影响。 */
+      const fixedBack = !calibrated && run.from>0 && marks[run.from].name==='右下角45度' &&
+                        marks[run.from+1] && marks[run.from+1].key &&
+                        state.roles[marks[run.from+1].key]==='粗加工区';
+      const useChoices = fixedBack ? choices.filter(c=>c.move==='后退') : choices;
+      for(const choice of useChoices){
+        if(calibrated){
+          const heading=((choice.heading-HEAD_IX['下']+4)%4)*90;
+          const from=marks[run.from].key, to=marks[run.to].key;
+          // 斜插回区使用固定车头方向，不允许沿相反航向进入。
+          if((from==='cornerRU' && to==='start1' && heading!==180) ||
+             (from==='cornerRD' && to==='start2' && heading!==0)) continue;
+        }
         const turn=choice.code>=3?turnName(choice.code):null;
         let heading=choice.heading, turns=prev.turns+(turn?1:0);
         const items=[...prev.runs,{kind:'move',run,code:choice.code,move:choice.move,
                                   cmdName:turn||choice.move,turn,heading}];
-        const station=STATION_WORK[marks[run.to].stop];
+        const waypoint=marks[run.to];
+        const station=waypoint.job || STATION_WORK[waypoint.stop];
         if(station){
-          const target=(HEAD_IX['下']+station.yaw/90)%4, delta=(target-heading+4)%4;
+          /* 到站对准yaw按"位置×身份"动态查表(2026-11-21), 设施互换后转向自动跟随 */
+          const work={...station,yaw:stationYawAt(waypoint.key,waypoint.stop)};
+          const target=(HEAD_IX['下']+work.yaw/90)%4, delta=(target-heading+4)%4;
           if(delta===2) continue;
           const code=delta===0?1:(delta===1?3:4);
           items.push({kind:'station',run:{from:run.to,to:run.to},code,
                       cmdName:delta?turnName(code):'到站对准',turn:delta?turnName(code):null,
-                      heading:target,station});
+                      heading:target,station:work});
           heading=target; turns+=delta?1:0;
         }
         next.push({heading,changes:prev.changes+choice.change,turns,runs:items});
@@ -893,14 +1218,21 @@ function cmdChain(marks, startHeading){
   const best=candidates[0], parts=[];
   let first=true;
   for(const item of best.runs){
+    /* 起点标记提到段首动作之前(2026-11-21): 避免"前进→暂存区"误读为去暂存区,
+       实际语义是"从暂存区(当前姿态)开始执行本段动作"。 */
+    if(first && item.kind==='move'){
+      const m0=marks[item.run.from];
+      parts.push({t:m0.stop||m0.name, stop:!!m0.stop, turn:false});
+    }
     if(item.turn)parts.push({t:item.turn,cmd:'turn'});
     if(item.kind==='station'){
-      parts.push({t:`${item.station.name}500ms（yaw ${item.station.yaw}°）`,cmd:'operation'});
+      const name=item.station.cmd?item.station.name:item.station.name+'500ms';
+      parts.push({t:name+'（yaw '+item.station.yaw+'°）',cmd:'operation'});
       continue;
     }
     parts.push({t:item.move,cmd:'move'});
     for(let i=item.run.from;i<=item.run.to;i++){
-      if(!first&&i===item.run.from)continue;
+      if(i===item.run.from)continue;   /* 起点: 首段已前置显示, 后续段=上一段末点不再重复 */
       const m=marks[i]; parts.push({t:m.stop||m.name,stop:!!m.stop,turn:!m.stop});
     }
     first=false;
@@ -1165,10 +1497,11 @@ function draw(){
   /* 区域标签（STM32 zone_labels 锚点） */
   tag(2050,150,'启停区1');
   tag(2050,2250,'启停区2');
-  tag(state.field.rawX,335,'原料区');
-  tag(210,1160,'暂存区');
-  tag(1200,2175,'粗加工区');
-  tag(2255,2400-state.field.qrY-40,'扫码区');   /* 内部Y = 2400 - 左下原点Y */
+  /* 站点身份标签: 画在身份所在节点场内侧(2026-11-20, 随互换移动) */
+  for(const role of ['原料区','暂存区','粗加工区','扫码区']){
+    const n=NODES[NODE_IX[keyOfRole(role)]], out=NODE_OUT[keyOfRole(role)];
+    tag(n.x+out.dx*175, n.y+out.dy*175, role);
+  }
 
   /* 固定站位标记 */
   const drawStation=(p,col)=>{
@@ -1176,8 +1509,8 @@ function draw(){
     ctx.beginPath(); ctx.arc(X(p.x),Y(p.y),Math.max(4,L(26)),0,Math.PI*2); ctx.fill(); ctx.stroke();
   };
   drawStation(STATION.start1,'#0b8a3e'); drawStation(STATION.start2,'#0b8a3e');
-  drawStation(STATION.qr,'#8a5ad0'); drawStation(STATION.raw,'#c98a00');
-  drawStation(STATION.rough,'#c98a00'); drawStation(STATION.storage,'#c98a00');
+  drawStation(STATION[keyOfRole('扫码区')],'#8a5ad0');
+  for(const role of ['原料区','粗加工区','暂存区']) drawStation(STATION[keyOfRole(role)],'#c98a00');
 
   /* 工程标注 */
   if(state.showDim){
@@ -1333,10 +1666,19 @@ function posTo100(x,y){
 }
 
 let drag=null;
+const activePtrs=new Map();
+let pinch=null;
 canvas.addEventListener('pointerdown',e=>{
   canvas.setPointerCapture(e.pointerId);
   const rect=canvas.getBoundingClientRect();
   const px=e.clientX-rect.left, py=e.clientY-rect.top;
+  activePtrs.set(e.pointerId,{x:px,y:py});
+  if(activePtrs.size===2){                       // 第二根手指进入 → 双指捏合缩放
+    drag=null; canvas.classList.remove('panning');
+    const [a,b]=[...activePtrs.values()];
+    pinch={d:Math.hypot(a.x-b.x,a.y-b.y)||1};
+    return;
+  }
   const wx=S2WX(px), wy=S2WY(py);
   const inField = wx>=0&&wx<=FIELD&&wy>=0&&wy<=FIELD;
 
@@ -1360,8 +1702,21 @@ canvas.addEventListener('pointerdown',e=>{
 canvas.addEventListener('pointermove',e=>{
   const rect=canvas.getBoundingClientRect();
   const px=e.clientX-rect.left, py=e.clientY-rect.top;
+  if(activePtrs.has(e.pointerId)) activePtrs.set(e.pointerId,{x:px,y:py});
   const wx=S2WX(px), wy=S2WY(py);
   $('coordHint').textContent = `X:${Math.round(wx)}  Y:${Math.round(2400-wy)} mm`;   // 左下角原点系显示
+  if(pinch&&activePtrs.size>=2){                 // 双指缩放：以两指中点为锚，按距离比例缩放
+    const [a,b]=[...activePtrs.values()];
+    const d=Math.hypot(a.x-b.x,a.y-b.y);
+    if(d>0&&pinch.d>0){
+      const cx=(a.x+b.x)/2, cy=(a.y+b.y)/2;
+      const wxc=view.ox+cx/view.scale, wyc=view.oy+cy/view.scale;
+      const ns=Math.max(0.06,Math.min(3,view.scale*(d/pinch.d)));
+      view.ox=wxc-cx/ns; view.oy=wyc-cy/ns; view.scale=ns;
+    }
+    pinch.d=d;
+    draw(); return;
+  }
   if(!drag) return;
   if(drag.type==='pan'){
     view.ox=drag.ox-(px-drag.sx)/view.scale;
@@ -1369,10 +1724,17 @@ canvas.addEventListener('pointermove',e=>{
     draw(); return;
   }
 });
-canvas.addEventListener('pointerup',()=>{
-  canvas.classList.remove('panning');
-  drag=null;
-});
+function endPtr(e){
+  activePtrs.delete(e.pointerId);
+  if(activePtrs.size<2) pinch=null;
+  if(activePtrs.size===1){                       // 捏合退回单指：以剩余手指为平移基准，避免跳变
+    const [p]=[...activePtrs.values()];
+    drag={type:'pan',sx:p.x,sy:p.y,ox:view.ox,oy:view.oy};
+  }
+  if(activePtrs.size===0){ canvas.classList.remove('panning'); drag=null; }
+}
+canvas.addEventListener('pointerup',endPtr);
+canvas.addEventListener('pointercancel',endPtr);
 canvas.addEventListener('contextmenu',e=>e.preventDefault());
 canvas.addEventListener('wheel',e=>{
   e.preventDefault();
@@ -1401,27 +1763,27 @@ function refreshNogoCnt(){
 }
 function replan(){
   // 任一占用变化后自动重算已规划的批次，保持路线与禁行同步
-  if(state.routes.b1) planBatch(1);
-  if(state.routes.b2) planBatch(2);
+  const planSecond=state.routes.b2 || state.routeErrors[2];
+  if(state.routes.b1 || state.routeErrors[1]) planBatch(1);
+  if(planSecond) planBatch(2);
   refreshNogoCnt();
 }
 $('selStart1').addEventListener('click',()=>{
   state.routeStart=1; $('selStart1').classList.add('on'); $('selStart2').classList.remove('on');
-  if(state.routes.b1) planBatch(1);
-  if(state.routes.b2) planBatch(2);
+  replan();
   saveLocal();
 });
 $('selStart2').addEventListener('click',()=>{
   state.routeStart=2; $('selStart2').classList.add('on'); $('selStart1').classList.remove('on');
-  if(state.routes.b1) planBatch(1);
-  if(state.routes.b2) planBatch(2);
+  replan();
   saveLocal();
 });
-$('btnBatch1').addEventListener('click',()=>planBatch(1));
+$('btnBatch1').addEventListener('click',()=>{planBatch(1);planBatch(2);});
 $('btnBatch2').addEventListener('click',()=>planBatch(2));
 $('btnClearRoute').addEventListener('click',()=>{
   state.routes.b1=state.routes.b2=null; state.currentBatch=0; state.anim.t=0;
   state.rxBoards[1]=null; state.rxBoards[2]=null;
+  state.routeErrors[1]=state.routeErrors[2]=null;
   state.txFrames[1]=state.txFrames[2]=0;
   updateRouteSendButtons();
   $('routeInfo').textContent='尚未规划。第一批：启停区→扫码区→原料区→粗加工区→暂存区\n第二批：暂存区→原料区→粗加工区→暂存区→回启停区（经右上角/右下角斜插，不经过45°点）';
@@ -1440,12 +1802,28 @@ function fieldApply(rx,qy){
 }
 $('fieldRawX').addEventListener('input',e=>{ const v=+e.target.value; if(!isNaN(v)) fieldApply(v,null); });
 $('fieldQrY').addEventListener('input',e=>{ const v=+e.target.value; if(!isNaN(v)) fieldApply(null,v); });
+/* ===== 站点身份互换下拉框(2026-11-20): 占用自动对调 ===== */
+for(const suf in ROLE_SEL){
+  const el=$('roleSel'+suf);
+  if(el) el.addEventListener('change', e=>setRole(ROLE_SEL[suf], e.target.value));
+}
+refreshRoleUI();
 $('btnGridCycle').addEventListener('click',()=>{
   state.gridIdx=(state.gridIdx+1)%4;
   $('btnGridCycle').textContent='网格 '+state.gridColsPreset[state.gridIdx]+' 列';
   draw();
 });
 $('btnFit').addEventListener('click',()=>{ fitView(); draw(); });
+function zoomAtCenter(k){
+  const cw=wrap.clientWidth, ch=wrap.clientHeight;
+  const px=cw/2, py=ch/2;
+  const wx=view.ox+px/view.scale, wy=view.oy+py/view.scale;
+  const ns=Math.max(0.06,Math.min(3,view.scale*k));
+  view.ox=wx-px/ns; view.oy=wy-py/ns; view.scale=ns;
+  draw();
+}
+$('btnZoomIn').addEventListener('click',()=>zoomAtCenter(1.3));
+$('btnZoomOut').addEventListener('click',()=>zoomAtCenter(1/1.3));
 $('chkGrid').addEventListener('change',e=>{ state.showGrid=e.target.checked; draw(); });
 $('chkAxis').addEventListener('change',e=>{ state.showAxis=e.target.checked; draw(); });
 $('chkDim').addEventListener('change',e=>{ state.showDim=e.target.checked; draw(); });
@@ -1495,11 +1873,12 @@ function segDirs(marks){
   }
   return dirs;
 }
-function dirRuns(marks){
+function dirRuns(marks, calibrated=false){
   const dirs=segDirs(marks), runs=[];
   let s=0;
   for(let i=0;i<dirs.length;i++)
-    if(i===dirs.length-1 || dirs[i+1]!==dirs[i] || STATION_WORK[marks[i+1].stop]){
+    if(i===dirs.length-1 || dirs[i+1]!==dirs[i] || STATION_WORK[marks[i+1].stop] ||
+       (calibrated && ['start1','start2'].includes(marks[i+2]?.key))){
       runs.push({dir:dirs[i],from:s,to:i+1}); s=i+1;
     }
   return runs;
@@ -1515,6 +1894,42 @@ function buildDebugRunFrame(batch){
   const b=[0xAA,0x55,0x13,batch&0xFF];
   b.push((0x13+(batch&0xFF))&0xFF,0x0D,0x0A);
   return new Uint8Array(b);
+}
+/* ===== 站点身份映射帧 0x25(2026-11-21) =====
+   AA 55 25 m1 m2 m3 m4 SUM 0D 0A：mi=位置i(默认布局的原料/暂存/粗加工/扫码位)上的身份编号
+   (1原料/2暂存/3粗加工/4扫码)，四值互异；STM32 应用后原样 ACK。车端到站作业与航向按此表。 */
+function buildRoleFrame(){
+  const ids={'原料区':1,'暂存区':2,'粗加工区':3,'扫码区':4};
+  const order=['raw','storage','rough','qr'];           /* 位置1..4 = 默认布局站位 */
+  const m=order.map(k=>ids[state.roles[k]]);
+  let sum=0x25; for(const v of m) sum=(sum+v)&0xFF;
+  return new Uint8Array([0xAA,0x55,0x25,...m,sum,0x0D,0x0A]);
+}
+let roleAck=null;
+function roleAckFeed(ch){
+  const ack=roleAck;
+  if(!ack) return;
+  if(ch===ack.frame[ack.index]) ack.index++;
+  else ack.index=ch===0xaa?1:0;
+  if(ack.index===ack.frame.length) ack.finish(true);
+}
+async function sendRoleFrame(){
+  const frame=buildRoleFrame();
+  for(let i=0;i<3;i++){
+    let timer;
+    const receipt=new Promise(resolve=>{
+      roleAck={frame,index:0,finish:resolve};
+      timer=setTimeout(()=>resolve(false),1200);
+    });
+    try{
+      await uartWrite(frame);
+      if(await receipt) return;
+    }finally{
+      roleAck=null;
+      clearTimeout(timer);
+    }
+  }
+  throw new Error('STM32 未确认站点身份，请检查固件版本和连接');
 }
 function buildSegFrame(batch, pts, cmd){
   const b=[0xAA,0x55, cmd, batch&0xFF, pts.length&0xFF];
@@ -1599,20 +2014,24 @@ async function sendRouteFrame(batch,ownsLock=false){
   const chain=route.chain,rb={seq:[],frames:0,lastTime:null,done:false,reliable:true};
   state.rxBoards[batch]=rb;state.debugStartSent[batch]=false;
   try{
+    await sendRoleFrame();
     const records=chain.runs.map(item=>{
       const pts=item.kind==='station'?[route.marks[item.run.from],route.marks[item.run.from]]:route.marks.slice(item.run.from,item.run.to+1);
       if(pts.length<2||pts.length>64)throw new Error('每段必须2～64个点');
-      const cmd=item.kind==='station'?1:pts.some(m=>m.name==='右上角45度'||m.name==='右下角45度')?3:1;
+      const cmd=item.kind==='station'?(item.station.cmd||1):pts.some(m=>m.name==='右上角45度'||m.name==='右下角45度')?3:1;
       const sf=buildSegFrame(batch,pts,cmd);
       return {code:item.code,coords:pts.map(m=>[m.x,2400-m.y]),data:[item.code,cmd,pts.length,...sf.slice(5,-3)]};
     });
     if(!records.length||records.length>32)throw new Error('每批必须1～32段');
+    if(state.routes[batch===1?'b1':'b2']!==route) throw new Error('任务或地图已更改，请重新上传');
     state.txFrames[batch]=records.length+2;
     const session=crypto.getRandomValues(new Uint32Array(1))[0]||1;
     const digest=routeCrc(records.flatMap(r=>r.data));
     updateRouteSendButtons();draw();
     const accepted=()=>{rb.frames++;rb.lastTime=new Date();draw();};
-    await uploadExchange(0,batch,session,0,[records.length,digest&255,digest>>>8],0,0xFFFF);accepted();
+    const begin=[records.length,digest&255,digest>>>8];
+    if(route.custom) begin.push((route.startHeading-HEAD_IX['下']+4)%4);
+    await uploadExchange(0,batch,session,0,begin,0,0xFFFF);accepted();
     let prefix=0xFFFF;
     for(let i=0;i<records.length;i++){
       const record=records[i];prefix=routeCrc(record.data,prefix);
@@ -1622,6 +2041,7 @@ async function sendRouteFrame(batch,ownsLock=false){
       accepted();logLine('rx',`📥 第${batch}批 第${i+1}/${records.length}段已保存并校验。`);
     }
     await uploadExchange(2,batch,session,records.length+1,[],records.length,digest);accepted();
+    if(state.routes[batch===1?'b1':'b2']!==route) throw new Error('任务或地图已更改，请重新上传');
     rb.done=true;state.txEndHeading[batch]=chain.endHeading;
     logLine('sys',`[系统] 第${batch}批上传完成：${records.length}段逐帧确认，STM32缓存CRC16一致，可以启动。`);
     draw();return true;
@@ -1635,12 +2055,13 @@ function updateRouteSendButtons(){
   updateDebugStartButton(1);
 }
 function updateDebugStartButton(){
-  for(const batch of [1,2]){
+  const ready=batch=>{
     const rb=state.rxBoards[batch];
-    $('btnDebugStart'+batch).disabled=routeUploadBusy || !!state.routeErrors[batch] ||
-      !(rb && rb.done && !state.debugStartSent[batch]);
-  }
-  $('btnDebugStartBoth').disabled=$('btnDebugStart1').disabled || $('btnDebugStart2').disabled;
+    return !routeUploadBusy && !state.routeErrors[batch] && rb?.done && !state.debugStartSent[batch];
+  };
+  $('btnDebugStart1').disabled=!ready(1);
+  $('btnDebugStart2').disabled=!ready(2);
+  $('btnDebugStartBoth').disabled=!ready(1) || !ready(2);
 }
 async function sendDebugStart(selection){
   if(routeUploadBusy||![1,2,3].includes(selection))return;
@@ -1680,6 +2101,7 @@ $('btnSendBoth').addEventListener('click',async()=>{
    收满发送帧数 → 回传板标注"回传完成"并删除该批路线任务 */
 const rxFsm = {st:0, cmd:0, batch:0, cnt:0, expect:0, idx:0, buf:new Uint8Array(4*64), sum:0};
 function rxFsmFeed(ch){
+  roleAckFeed(ch);
   routeAckFeed(ch);
   switch(rxFsm.st){
     case 0:
@@ -1758,7 +2180,176 @@ function rxEchoAccept(cmd, batch, pts, act){
   }
 }
 
-/* ================= 串口（Web Serial / ZigBee） ================= */
+/* ================= 串口（Web Serial / WebUSB / ZigBee） =================
+   WebUSB 串口桥：安卓 Chrome 无 Web Serial 时自动使用（CH340/CH341/CH9102、CP210x、FT232、CDC-ACM），
+   芯片控制传输与分频算法参照 Linux 内核驱动 ch341.c / cp210x.c / ftdi_sio.c / cdc-acm.c */
+const USB_DEV={requestType:'vendor',recipient:'device'};
+const USB_IF={requestType:'vendor',recipient:'interface'};
+const u16=n=>new Uint8Array([n&255,(n>>8)&255]);
+const u32=n=>new Uint8Array([n&255,(n>>8)&255,(n>>16)&255,(n>>24)&255]);
+const hex4=n=>(n>>>0).toString(16).padStart(4,'0').toUpperCase();
+let usbDev=null,usbName='';
+function ch341Divisor(speed,limited){
+  const CLKRATE=48000000,clkDiv=(ps,fact)=>1<<(12-3*ps-fact);
+  const minRates=[0,1,2,3].map(ps=>CLKRATE/(clkDiv(ps,1)*512));
+  speed=Math.min(Math.max(speed,46),1500000);
+  let fact=1,ps;
+  for(ps=3;ps>=0;ps--) if(speed>minRates[ps]) break;
+  if(ps<0) throw {name:'Unsupported',message:'CH340 不支持该波特率'};
+  let clk=clkDiv(ps,fact);
+  let div=Math.floor(CLKRATE/(clk*speed));
+  if(div<9||div>255||(ps<3&&limited)){ div=Math.floor(div/2); clk*=2; fact=0; }
+  if(div<2) throw {name:'Unsupported',message:'CH340 不支持该波特率'};
+  if(16*CLKRATE/(clk*div)-16*speed>=16*speed-16*CLKRATE/(clk*(div+1))) div++;
+  if(fact===1&&div%2===0){ div/=2; fact=0; }
+  return ((0x100-div)<<8)|(fact<<2)|ps;
+}
+const CP210X_AN205=[[56,300],[600,600],[1200,1200],[1800,1800],[2400,2400],[4000,4000],
+  [4800,4803],[7200,7207],[9600,9612],[14400,14428],[16000,16062],[19200,19250],
+  [28800,28912],[38400,38601],[51200,51558],[56000,56280],[57600,58053],[64000,64111],
+  [76800,77608],[115200,117028],[128000,129347],[153600,156868],[230400,237832],
+  [250000,254234],[256000,273066],[460800,491520],[500000,567138],[576000,670254],[921600,Infinity]];
+function ftdiDivisor(baud,hiSpeed){
+  const frac=[0,3,2,4,1,5,6,7];
+  const d3=Math.round((hiSpeed?8*120000000:48000000)/(hiSpeed?10:2)/baud);
+  let div=(d3>>3)|(frac[d3&7]<<14);
+  if(div===1) div=0; else if(div===0x4001) div=1;
+  return hiSpeed?div|0x20000:div;
+}
+function usbBulkEndpoints(intf){
+  const eps={in:null,out:null};
+  for(const alt of intf.alternates)
+    for(const ep of alt.endpoints)
+      if(ep.type==='bulk') eps[ep.direction==='in'?'in':'out']=ep.endpointNumber;
+  return eps;
+}
+function usbIdentify(d,baud){
+  const v=d.vendorId,p=d.productId,vidpid=hex4(v)+':'+hex4(p);
+  const ctl=(setup,request,value,index,data)=>d.controlTransferOut({...setup,request,value,index},data);
+  const useInterface=(num,epSrc)=>{
+    const eps=usbBulkEndpoints(epSrc);
+    if(eps.in===null||eps.out===null) throw {name:'Unsupported',message:'USB 串口设备缺少批量端点'};
+    return {claim:[num],epIn:eps.in,epOut:eps.out};
+  };
+  const intfs=d.configuration?d.configuration.interfaces:[];
+  const cdcCtl=intfs.find(i=>i.alternates[0].interfaceClass===0x02);
+  const cdcData=intfs.find(i=>i.alternates[0].interfaceClass===0x0a);
+  if(v===0x1a86&&(p===0x7523||p===0x5523||p===0x55d4)){
+    return {name:(p===0x55d4?'CH9102':p===0x5523?'CH341':'CH340')+' ('+vidpid+')',
+      async setup(){
+        let version=0x27,limited=false;
+        try{const r=await d.controlTransferIn({...USB_DEV,request:0x5f,value:0,index:0},2);version=r.data.getUint8(0);}catch(e){}
+        try{await d.controlTransferIn({...USB_DEV,request:0x95,value:0x0005,index:0},2);}catch(e){limited=true;}
+        await ctl(USB_DEV,0xa1,0,0);
+        let val=ch341Divisor(baud,limited);
+        if(version>0x27) val|=0x80;
+        await ctl(USB_DEV,0x9a,0x1312,val);
+        if(version>=0x30) await ctl(USB_DEV,0x9a,0x2518,0xc3);
+        await ctl(USB_DEV,0xa4,0x9f,0);
+        await ctl(USB_DEV,0x9a,0x2727,0);
+        return useInterface(0,intfs[0]);
+      }};
+  }
+  if(v===0x10c8||(v===0x10c4&&(p&0xfff0)===0xea60)){
+    return {name:'CP210x ('+vidpid+')',
+      async setup(){
+        await ctl(USB_IF,0x00,0x0001,0);
+        const rate=baud>=1000000?baud:CP210X_AN205.find(r=>baud<=r[1])[0];
+        try{
+          await ctl(USB_IF,0x1e,0,0,u32(rate));
+        }catch(e){
+          const div=Math.round(0x38417100/baud);
+          if(div>0xffff) throw e;
+          await ctl(USB_IF,0x01,0,0,new Uint8Array([0x30,0x00,...u16(div)]));
+        }
+        await ctl(USB_IF,0x03,0,0,u16(0x0800));
+        await ctl(USB_IF,0x13,0,0,new Uint8Array([...u32(0x01),...u32(0x40),0,0,0,0,0,0,0,0]));
+        await ctl(USB_IF,0x09,0,0); await ctl(USB_IF,0x0a,0,0);
+        await ctl(USB_IF,0x07,0,0,u16(0x0303));
+        return useInterface(0,intfs[0]);
+      }};
+  }
+  if(v===0x0403){
+    return {name:'FTDI FT232 ('+vidpid+')',
+      async setup(){
+        const hi=p===0x6011||p===0x6014||(p===0x6010&&d.deviceVersion>=0x0600);
+        const div=ftdiDivisor(baud,hi);
+        await ctl(USB_DEV,0x00,0,0);
+        await ctl(USB_DEV,0x03,div&0xffff,(div>>16)&0xff);
+        await ctl(USB_DEV,0x04,8,0);
+        await ctl(USB_DEV,0x02,0,0);
+        await ctl(USB_DEV,0x06,0,0); await ctl(USB_DEV,0x07,0,0);
+        await ctl(USB_DEV,0x09,1,0);
+        await ctl(USB_DEV,0x01,0x0303,0);
+        return useInterface(0,intfs[0]);
+      }};
+  }
+  if(cdcCtl){
+    return {name:'CDC-ACM ('+vidpid+')',
+      async setup(){
+        const ctlNum=cdcCtl.interfaceNumber;
+        const data=cdcData?usbBulkEndpoints(cdcData):usbBulkEndpoints(cdcCtl);
+        await d.controlTransferOut({requestType:'class',recipient:'interface',request:0x20,value:0,index:ctlNum},
+          new Uint8Array([...u32(baud),0,0,8]));
+        await d.controlTransferOut({requestType:'class',recipient:'interface',request:0x22,value:0x0003,index:ctlNum});
+        if(data.in===null||data.out===null) throw {name:'Unsupported',message:'USB 串口设备缺少批量端点'};
+        return {claim:[ctlNum,...(cdcData?[cdcData.interfaceNumber]:[])],epIn:data.in,epOut:data.out};
+      }};
+  }
+  if(v===0x067b) return {name:'',unsupported:'暂不支持 PL2303 芯片，请换 CH340 或 CP2102 的线'};
+  return {name:'',unsupported:'无法识别的 USB 串口芯片，请换 CH340 / CP2102 / FT232 的线'};
+}
+async function usbClose(){const d=usbDev;usbDev=null;usbName='';if(d){try{await d.close();}catch(e){}}}
+function usbWrapPort(dev){
+  let cancelled=false;
+  return {
+    kind:'usb',
+    readable:{getReader(){
+      cancelled=false;
+      return {
+        read:async()=>{
+          for(;;){
+            if(cancelled) return {value:undefined,done:true};
+            let r;
+            try{r=await dev.read();}
+            catch(e){if(cancelled) return {value:undefined,done:true}; throw e;}
+            if(r.data&&r.data.byteLength) return {value:r.data,done:false};
+          }
+        },
+        cancel:async()=>{cancelled=true;},
+        releaseLock(){}
+      };
+    }},
+    writable:{getWriter(){return {write:data=>dev.write(new Uint8Array(data)),releaseLock(){}};}},
+    close:async()=>{cancelled=true;await usbClose();}
+  };
+}
+async function usbOpen(baud){
+  if(!navigator.usb||typeof navigator.usb.requestDevice!=='function')
+    throw {name:'NoUsb',message:'当前浏览器不支持 WebUSB。请用 Chrome 打开本页'};
+  const device=await navigator.usb.requestDevice({filters:[]});
+  const chip=usbIdentify(device,baud);
+  const vidpid=hex4(device.vendorId)+':'+hex4(device.productId);
+  if(chip.unsupported) throw {name:'Unsupported',message:chip.unsupported+' ('+vidpid+')'};
+  try{
+    await device.open();
+    if(device.configuration===null) await device.selectConfiguration(1);
+    const s=await chip.setup();
+    for(const n of s.claim) await device.claimInterface(n);
+    usbDev=device; usbName=chip.name;
+    return usbWrapPort({read:()=>device.transferIn(s.epIn,1024),write:bytes=>device.transferOut(s.epOut,bytes)});
+  }catch(e){
+    try{await device.close();}catch(e2){}
+    throw e;
+  }
+}
+function usbErrText(e){
+  const s=String(e&&e.message||e);
+  if(/claim interface/i.test(s)) return '系统已占用该串口芯片，网页无法接管。请关闭正在使用它的 App，或换 CP2102 芯片的线';
+  if(e&&e.name==='SecurityError') return '没有权限访问 USB 设备';
+  if(e&&e.name==='NoUsb') return e.message;
+  return s;
+}
 let serial={port:null,reader:null,writer:null,keepReading:false};
 const logBox=$('log');
 function logLine(cls,text){
@@ -1784,20 +2375,25 @@ function setSerialStat(text,ok){
   $('footSerial').textContent = '串口：'+text;
 }
 async function serialConnect(){
-  if(!navigator.serial){ logLine('sys','[系统] 当前浏览器不支持 Web Serial，请使用 Chrome / Edge 打开本页。'); return; }
+  if(!navigator.serial&&!navigator.usb){ logLine('sys','[系统] 当前浏览器不支持网页串口，请使用 Chrome / Edge 打开本页。'); return; }
   try{
-    const port=await navigator.serial.requestPort();
     const baud=+$('baud').value;
-    await port.open({baudRate:baud, dataBits:8, stopBits:1, parity:'none', flowControl:'none'});
+    let port;
+    if(navigator.serial){
+      port=await navigator.serial.requestPort();
+      await port.open({baudRate:baud, dataBits:8, stopBits:1, parity:'none', flowControl:'none'});
+    }else{
+      port=await usbOpen(baud);   // 手机 Chrome：WebUSB 串口桥
+    }
     serial.port=port; serial.keepReading=true;
-    const info=port.getInfo();
-    const idStr=(info.usbVendorId?` USB ${info.usbVendorId.toString(16).padStart(4,'0')}:${(info.usbProductId||0).toString(16).padStart(4,'0')}`:'');
+    const info=port.getInfo?port.getInfo():{};
+    const idStr=(info.usbVendorId?` USB ${info.usbVendorId.toString(16).padStart(4,'0')}:${(info.usbProductId||0).toString(16).padStart(4,'0')}`:(usbName?' WebUSB '+usbName:''));
     setSerialStat(`已连接 @ ${baud}bps${idStr}`,true);
     logLine('sys',`[系统] 串口已打开，波特率 ${baud}。`);
     readLoop(port);
   }catch(err){
     if(err.name==='NotFoundError') logLine('sys','[系统] 未选择端口。');
-    else logLine('sys',`[系统] 连接失败：${err.message}`);
+    else logLine('sys',`[系统] 连接失败：${usbErrText(err)}`);
   }
 }
 async function readLoop(port){
@@ -1867,6 +2463,11 @@ $('sendText').addEventListener('keydown',e=>{ if(e.key==='Enter') $('btnSend').c
 navigator.serial?.addEventListener?.('disconnect',e=>{
   if(e.target===serial.port){ cancelRouteAck('设备已拔出');logLine('sys','[系统] 设备已拔出。'); serial={port:null,reader:null,writer:null,keepReading:false}; setSerialStat('未连接'); }
 });
+navigator.usb?.addEventListener?.('disconnect',e=>{
+  if(!usbDev||e.device!==usbDev) return;
+  usbDev=null; usbName='';
+  if(serial.port){ cancelRouteAck('USB 设备已拔出'); serial={port:null,reader:null,writer:null,keepReading:false}; setSerialStat('未连接'); logLine('sys','[系统] USB 设备已拔出，串口已断开。'); }
+});
 
 /* ================= 导入导出 / 本地保存 ================= */
 function saveLocal(){
@@ -1878,6 +2479,7 @@ function saveLocal(){
       gridIdx:state.gridIdx,
       routeStart:state.routeStart,
       field:state.field,
+      roles:state.roles,
       params, paramDirty:state.paramDirty,
     }));
   }catch(e){}
@@ -1889,6 +2491,13 @@ function applyConfig(cfg,legacy){
   if(cfg.field && cfg.field.rawX>=1100 && cfg.field.rawX<=1300 && cfg.field.qrY>=1100 && cfg.field.qrY<=1300){
     state.field={rawX:cfg.field.rawX, qrY:cfg.field.qrY};
     $('fieldRawX').value=cfg.field.rawX; $('fieldQrY').value=cfg.field.qrY;
+  }
+  if(cfg.roles){
+    const ks=['qr','raw','rough','storage'];
+    if(ks.every(k=>Object.hasOwn(ROLE_HOME,cfg.roles[k])) && new Set(ks.map(k=>cfg.roles[k])).size===4){
+      state.roles={qr:cfg.roles.qr, raw:cfg.roles.raw, rough:cfg.roles.rough, storage:cfg.roles.storage};
+      refreshRoleUI();
+    }
   }
   applyField();
   // 旧版存档不迁移参数（避免旧默认覆盖新默认）；新版只恢复用户手动调过的参数
@@ -1935,11 +2544,12 @@ setMode('pan');
 refreshNogoCnt();
 fitView(); draw();
 applyField();                 /* 现场标定联动(默认或存档值) */
-planBatch(1); planBatch(2);   // 打开即给出当前标定下的两批参考路线
+planMission();   // 打开即给出当前标定下的两批参考路线
 
 /* 调试 / 二次开发接口（串口协议确定后可在此挂接） */
 window.MapApp={
   state, planBatch, draw, fitView,
+  __i:{NODES,NODE_IX,EDGES,graphRoute,cmdChain,dirRuns,segDirs,STATION_WORK,HEAD_IX,onLineSeg,losClear,TURN_EPS,keyOfRole,layoutFacility},
   __serialLineHandlers:[],
 };
 window.__serialLineHandlers=window.MapApp.__serialLineHandlers;

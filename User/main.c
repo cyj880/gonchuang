@@ -19,9 +19,14 @@
 #include "odom_task.h"
 #include "imu.h"
 #include "rdk_center.h"
-#include "arm_m2006.h"
 #include "lift_zdt.h"
 #include "belt_zdt.h"
+
+/* ---- 直线行驶巡航调速：修改后重新编译烧录 ----
+   1.00f对应巡航上限283.5RPM，当前1.15f约326RPM。
+   网页「直行调参」可试调，重启或恢复固件默认会恢复下面的值。 */
+#define STRAIGHT_SPEED_SCALE  1.00f
+const float g_straight_speed_scale = STRAIGHT_SPEED_SCALE;
 
 /* ---- 放料夹爪角度调节（180°舵机，单位：度，范围0~180；修改后重新编译烧录）----
    两轮粗加工、两轮暂存及网页1C放料/取回共用；原料区1A/1E抓取角度独立。
@@ -79,23 +84,13 @@ static void startup_create_task(TaskFunction_t entry, const char *name,
   *   2. 舵机扫描   —— PA1（TIM5_CH2）0↔180° 往复，每 100ms 走 10°
   *   3. 坐标链路   —— 接收走 UART7（PE7=RX），发送走 UART8（PE1=TX），115200-8N1，
   *   *      接收坐标帧（AA 55 01 BATCH N ... SUM 0D 0A），解析成功后打印回上位机
- *   6. 摄像头 + 任务码显示屏 —— 一根 UART8（PE0=RX / PE1=TX）同时接两边：
- *          PE0 ← MaixCam 的 TX：收二维码内容(任务码)（帧格式 AA 55 | LEN | 内容 | SUM，
- *                只发内容不回传坐标；没码静默，CAM_FRESH_MS 内没新帧=无码）
- *          PE1 → 任务码显示屏(F103) 的 USART2_RX：转发任务码 + 搬运信息
- *                （任务码行 "426+213+432+123"；搬运信息行 "S,抓取正确,放置正确,当前载物"）
- *          摄像头只发、显示屏只收，所以一根口就够，不会打架；
- *          显示屏原来的回传线 PA2 不用接（任务码现在由摄像头直接给主控）
- *          接口都在 Hardware/uart8.c：
- *            任务码 UART8_GetCode()/UART8_Color()/UART8_Ring()/UART8_StackRing()/UART8_NewCode()
- *            链路   UART8_CamHasTarget()/UART8_CamFrames()
- *            上报   UART8_GrabOk()/UART8_PlaceOk()/UART8_LoadInc()/UART8_SetLoad()
+ *   扫码与任务码显示屏：USART3 PD8/PD9连接RDK，到扫码区发模式06，接收0x19任务码。
+ *          UART8仅启用PE1 TX（115200），给外接显示屏发送任务码和统计；PE0留空。
   *   4. 四轮电机   —— CAN2（PB12=RX/PB13=TX，1Mbps）驱动 4 路 Emm_V5 闭环步进，
   *          一次调用下发四轮速度并同步起步（Task/motor_task.c）
  *   5. TFT-LCD    —— 1.8寸 ST7735S（硬件SPI1+DMA2_Stream3，5.25MHz）：PB3=SCK / PA7=SDA /
  *          PB9=DC / PB0=RES / PA6=CS / PI2=BL（背光），驱动见 Hardware/LCD.c
- *          三页显示：页面0 = UART7 路线坐标，页面1 = UART8 收回来的任务码 + 上报计数，
- *          页面2 = 编码器里程计调试页；A 板 PB2 按键切换页面（KeyTask 回调里调 LCD_TogglePage()）
+ *          任务启动后显示里程计调试页。
  *          ★ main.c 必须调用 LCD_Init()（曾因该调用丢失导致"背光常亮+整屏纯白"）
  *   6. 编码器里程计 —— 欧艾迪 RS485 绝对值编码器（OID-R3806D-17S1S，17bit单圈，Modbus-RTU）：
  *          编码器 白(485A)/绿(485B) -> RS485收发模块 -> USART2（PD5=TX / PD6=RX，蓝牙口）；
@@ -127,16 +122,15 @@ int main(void)
     Servo_Init();			/* 180°舵机: PA1(TIM5_CH2) */
     Servo270_Init();        /* 270°舵机: PA0(TIM5_CH1, 蓝排针丝印TIM2_CH1), 须在Servo_Init()后 */
 	LCD_Init();
-    board_init();           /* CAN2 初始化：PB12=RX / PB13=TX，1Mbps，供 4 路 Emm_V5 电机使用 */
-    Arm_M2006_Init();       /* 夹爪伸出电机：CAN1 PD0/PD1，C610 ID1，首次反馈记为0度 */
+    board_init();           /* CAN2 初始化：PB12=RX / PB13=TX，1 Mbps；地址1～7共用 */
     UART7_ZigBee_Init(115200); /* 上位机坐标串口：PE7=RX收坐标帧 / PE8=TX回传网页(命令字02帧)，收发双向 */   //ZigBee链路：接收电脑发送的坐标，并回传给网页端显示
-    UART8_LinkInit();       /* 摄像头帧解析 + 任务码解析 + 上报变量初始化 */
+    UART8_Init(115200u);     /* PE1 TX连接外接任务码显示屏 */
+    UART8_LinkInit();       /* 任务码和上报变量初始化 */
     (void)UART8_InjectTask(startup_task_digits); /* 开机即可使用默认物料/环号计划 */
-    UART8_Init(115200);     /* 默认任务码发布后再启用接收，后续扫码可覆盖 */
     IMU_Init(IMU_Select);  /* 只初始化所选陀螺仪；共享USART6/PG9，选择在上电时锁存。 */
     route_rx_init();        /* UART7发送互斥锁: ACK帧(电机任务)与02回传帧(LCD任务)防交错 */
     Encoder_RS485_Init();   /* RS485绝对值编码器: USART2(PD5=TX/PD6=RX) + PA4方向脚, Modbus轮询站号1 */                           
-    RDK_Center_Init(115200); /* RDK圆心链路: USART3(PD8=TX/PD9=RX) */
+    RDK_Center_Init(115200); /* RDK视觉和扫码链路: USART3(PD8=TX/PD9=RX) */
 
     /* 上电提示音：蜂鸣器（PH6, TIM12_CH1, 2700Hz）鸣叫1s后关闭。
        此处调度器尚未启动，Delay_ms使用DWT；运行期调用则让出RTOS调度。 */
@@ -193,7 +187,6 @@ int main(void)
     LCD_ShowString(0, 60, "Creating tasks...", LCD_6X8);
     startup_create_task(KeyTask, "Key", 256, 2);       /* PB2按键 */
     startup_create_task(MotorTask, "Motor", 2048, 2);  /* 四轮电机 */
-    startup_create_task(Arm_M2006_Task, "Arm2006", 256, 3); /* 100Hz RM控制 */
     startup_create_task(OdomTask, "Odom", 2048, 3);    /* 连续RS485里程计 */
     startup_create_task(LCD_Task, "LCD", 1024, 1);     /* TFT显示 */
 //    UART8_ReportTask 不在此创建：由 MotorTask 在到扫码区开始找码时动态创建

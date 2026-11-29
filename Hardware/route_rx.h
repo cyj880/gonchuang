@@ -93,15 +93,32 @@
 /*13帧: AA 55 | 13 | SELECT | SUM | 0D 0A；1第一批/2第二批/3两批连续*/
 #define CMD_RDK_CENTER   0x14    /* UART7: AA 55 14 X Y SUM 0D 0A，X/Y=01/00/FF */
 #define CMD_RING_ALIGN   0x15    /* UART7: AA55 15 OP VALUE SUM 0D0A */
-#define CMD_ARM_ANGLE    0x16    /* UART7: AA55 16 ANGLE_L ANGLE_H SUM 0D0A */
+#define CMD_ARM_POS      0x28    /* UART7: AA55 28 PUL_L PUL_H SUM 0D0A，范围见 ARM_ZDT_MAX_PUL */
 #define CMD_LIFT_POS     0x17    /* UART7: AA55 17 P0 P1 P2 P3 SUM 0D0A，uint32小端 */
 #define CMD_SERVO_ANGLE  0x18    /* UART7: AA55 18 A1L A1H A2L A2H SUM 0D0A，两个uint16小端 */
 #define CMD_BELT_POS     0x19    /* UART7: AA55 19 P0 P1 P2 P3 SUM 0D0A，0~10000，0上电/1540抓取/7050中心 */
 #define CMD_GRAB_SEQ     0x1A    /* UART7: AA55 1A M SUM 0D0A，M:00=按当前序号自动 01~03=固定第几块 */
 #define CMD_TASK_INJECT  0x1B    /* UART7: AA55 1B D0..D5 SUM 0D0A，12位任务码压缩6字节(D_i=digit[2i]<<4|digit[2i+1], 每半字节1~6) */
 #define CMD_STACK_ALIGN  0x1D    /* UART7: AA55 1D SUM 0D0A, 启动码垛对位(0x14单中心点闭环) */
+#define CMD_STRAIGHT_TUNE     0x23u   /* UART7直行参数读写 */
+#define CMD_STRAIGHT_TUNE_ACK 0x24u
+#define STRAIGHT_TUNE_COUNT   26u
+enum { STRAIGHT_TUNE_READ, STRAIGHT_TUNE_WRITE, STRAIGHT_TUNE_RESET };
+enum { STRAIGHT_TUNE_OK, STRAIGHT_TUNE_BUSY, STRAIGHT_TUNE_INVALID };
+
+typedef struct
+{
+    uint8_t op, tag;
+    float values[STRAIGHT_TUNE_COUNT]; /* 线协议为IEEE-754 binary32小端 */
+} StraightTuneRequest;
+uint8_t straight_tune_get(StraightTuneRequest *request);
+void straight_tune_ack(uint8_t tag, uint8_t status, const float *values);
+
 #define CMD_STATION_RUN  0x22    /* AA55 22 S SUM 0D0A：独立站点视觉+取放，S同1C(1~4) */
 #define CMD_LIGHT_PWM    0x1F    /* AA55 1F P SUM 0D0A：PI6亮度P=0~100，执行后原样ACK */
+#define CMD_STATION_ROLE 0x25    /* AA55 25 m1 m2 m3 m4 SUM 0D0A：站点身份映射(2026-11-21)。mi=位置i的身份编号，
+    位置1..4=默认布局的原料区/暂存区/粗加工区/扫码区站位，身份1原料/2暂存/3粗加工/4扫码，四值须互异。
+    应用后原样ACK；到站作业分派与航向按此表(航向: 非扫码身份 位置1→90/2→0/3→270/4→180, 扫码身份再+180°)。 */
 #define CMD_RAW_RUN      0x1E    /*AA55 1E B SUM 0D0A：B=1/2，当前朝向记90°，独立原料区全流程*/
 #define CMD_PLACE_SEQ    0x1C    /* UART7: AA55 1C S SUM 0D0A，1首轮粗加工/2次轮粗加工/3首轮暂存/4次轮暂存，直接放三块 */
 /* 14调试帧方向：1正向、0禁用、-1反向，至少启用一轴；短帧AA 55 14 14 0D 0A使用默认方向。 */
@@ -138,14 +155,21 @@ typedef struct
 uint8_t cmd_get(ZbeeCmd *c);                     /* 取走一条新命令，1=有 */
 void cmd_last(ZbeeCmd *c, uint8_t *cnt);         /* LCD 只读最后命令 */
 void cmd_tx_ack(const ZbeeCmd *c);               /* 按原命令字+载荷回应答帧(任务上下文) */
+uint8_t route_station_role(uint8_t pos);         /* 查位置1..4的站点身份编号(1原料/2暂存/3粗加工/4扫码, 默认布局1..4) */
 uint8_t route_debug_take(uint8_t batch);          /*1/2单批；3原子检查并锁定两批*/
 uint8_t route_upload_processing(void); /*最后一帧保存/ACK正在收尾，启动事件可短暂等待*/
+uint8_t route_debug_custom(uint8_t batch);
+uint16_t route_debug_start_heading(uint8_t batch);
 uint8_t route_debug_finished(uint8_t batch);      /*缓存点序正常耗尽，区别于不连续路段*/
+
+/* 20 DATA 段内的 CMD 扩展，沿用两个重合的坐标。 */
+#define ROUTE_CMD_RING_PICK  0x26u
+#define ROUTE_CMD_RING_PLACE 0x27u
 
 typedef struct
 {
     uint8_t action;                            /*首次点对带04动作；同段后续点对只带前进/后退*/
-    uint8_t station;                           /*01帧两个相同坐标：原地到站动作*/
+    uint8_t station;                           /* 重合坐标表示到站，值为段CMD */
     uint16_t from_x, from_y, to_x, to_y;        /*上位机发送坐标：左下原点，mm*/
 } RouteDebugLeg;
 

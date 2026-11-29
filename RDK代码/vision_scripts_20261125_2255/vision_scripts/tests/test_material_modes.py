@@ -39,6 +39,9 @@ class FakeCamera:
         with self.lock:
             return self.frames.popleft() if self.frames else None
 
+    def read_sample(self):
+        return self.read(), time.monotonic_ns()
+
     def put(self, frame):
         with self.lock:
             self.frames.append(frame)
@@ -48,11 +51,13 @@ class FakeCamera:
 
 
 def six_colors():
+    # 圆心 x 全部落在追踪模式识别 ROI [95,545] 内（2026-11-17 ROI 裁剪后
+    # ROI 外物料对 track 模式不可见；间距 80px 避免外接框粘连）
     hsv = np.full((480, 640, 3), (0, 0, 180), dtype=np.uint8)
     for index, value in enumerate(((0, 220, 180), (26, 220, 180),
                                    (110, 220, 180), (70, 180, 180),
                                    (0, 20, 30), (99, 200, 180))):
-        cv2.circle(hsv, (60 + index * 100, 230), 25, value, -1)
+        cv2.circle(hsv, (120 + index * 80, 230), 25, value, -1)
     return cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
 
 
@@ -84,7 +89,8 @@ class MaterialIntegrationTests(unittest.TestCase):
     def tearDown(self):
         for worker in self.workers:
             worker.close()
-            self.assertFalse(worker._thread.is_alive())
+            thread = worker if isinstance(worker, threading.Thread) else worker._thread
+            self.assertFalse(thread.is_alive())
         self.tmp.cleanup()
 
     def worker(self, track=False, path=None):
@@ -93,7 +99,6 @@ class MaterialIntegrationTests(unittest.TestCase):
         return worker
 
     def process(self, worker, frame=None):
-        time.sleep(0.04)  # 覆盖真实工作线程，同时满足测速最小20ms帧间隔。
         source = time.monotonic_ns()
         worker.submit(self.frame if frame is None else frame, source)
         wait_for(lambda: worker.latest_source_ns == source)
@@ -140,38 +145,43 @@ class MaterialIntegrationTests(unittest.TestCase):
 
     def test_region_priority_and_multi_invalid(self):
         # 三区选择（优先级 1>2>3）：区内唯一→目标=区内那个并上报区号；
-        # 区内≥2 同色→该区歧义跳过/全歧义→MULTI 无效（用户决定）
+        # 区内≥2 同色→该区歧义跳过/全歧义→MULTI 无效（用户决定）。
+        # 区坐标按 2026-11-16 现场微调默认值：近端 (320,360) 180x160、
+        # 左远端 (180,160)、右远端 (460,160) 各 170x160。
+        def blue_frame(points):
+            hsv = np.full((480, 640, 3), (0, 0, 180), np.uint8)
+            for cx, cy in points:
+                cv2.circle(hsv, (cx, cy), 25, (110, 220, 180), -1)
+            return cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
+
         worker = self.worker(track=True)
         worker.start_mode(color=3)
-        result = self.process(worker)              # 蓝 blob (260,230)：近端区唯一
+        result = self.process(worker, blue_frame(((320, 360),)))  # 近端区唯一
         self.assertEqual(result['status'], 'TRACKING')
         self.assertEqual(result['target'].color_id, 3)
         self.assertTrue(result['in_region'])
         self.assertEqual(result['region'], 1)      # REGION_NEAR
         self.assertEqual(result['state_name'], 'WAIT_MOTION')
 
-        hsv = np.full((480, 640, 3), (0, 0, 180), np.uint8)
-        for cx in (280, 380):                      # 两个蓝物料都在近端区
-            cv2.circle(hsv, (cx, 240), 25, (110, 220, 180), -1)
-        result = self.process(worker, cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR))
-        self.assertEqual(result['state'], STATE_MULTI)
+        result = self.process(worker, blue_frame(((300, 360), (360, 360))))
+        self.assertEqual(result['state'], STATE_MULTI)  # 近端区两个蓝
         self.assertEqual(result['region'], 0)
         self.assertFalse(result['grasp_ready'])
         self.assertIsNone(result['grasp_center'])
 
         # 优先级跳过：近端区 2 个蓝（歧义）+ 左远端区 1 个蓝 → 报左远端
-        hsv = np.full((480, 640, 3), (0, 0, 180), np.uint8)
-        for cx, cy in ((280, 240), (380, 240), (150, 160)):
-            cv2.circle(hsv, (cx, cy), 25, (110, 220, 180), -1)
-        result = self.process(worker, cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR))
+        result = self.process(worker, blue_frame(
+            ((300, 360), (360, 360), (180, 160))))
         self.assertEqual(result['status'], 'TRACKING')
         self.assertEqual(result['region'], 2)      # 跳过歧义的近端区
         self.assertTrue(result['in_region'])
-        self.assertEqual(result['target'].center[0], 150)
+        self.assertEqual(result['target'].center[0], 180)
 
-        hsv = np.full((480, 640, 3), (0, 0, 180), np.uint8)
-        cv2.circle(hsv, (320, 460), 25, (110, 220, 180), -1)  # 三区之外唯一
-        result = self.process(worker, cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR))
+        # 三区之外且在 ROI 内（ROI 外如 (320,460) 已被裁剪清零、对 track
+        # 模式不可见，故用 (320,250) 验证区外语义）。首帧距上帧基线瞬变
+        # 如实视为运动，第二帧基线重建后才报 OUT_OF_REGION。
+        self.process(worker, blue_frame(((320, 250),)))
+        result = self.process(worker, blue_frame(((320, 250),)))
         self.assertEqual(result['status'], 'TRACKING')
         self.assertEqual(result['region'], 0)
         self.assertFalse(result['in_region'])
@@ -288,8 +298,10 @@ class MaterialIntegrationTests(unittest.TestCase):
         publisher = main.VisionPublisher(link, workers, manager)
         manager.publisher = publisher
         cam = FakeCamera()
-        dispatcher = main.FrameDispatcher(cam, manager)
+        dispatcher = main.FrameDispatcher(manager, 'main', 'qr')
         publisher.start()
+        camera_mock = patch.object(main, 'Camera', return_value=cam)
+        camera_mock.start()
         dispatcher.start()
         try:
             for mode, color in ((main.MATERIAL_ALL, None), (main.MATERIAL_TRACK, 3),
@@ -347,7 +359,7 @@ class MaterialIntegrationTests(unittest.TestCase):
         finally:
             dispatcher.stop()
             publisher.stop()
-            cam.close()
+            camera_mock.stop()
         self.assertTrue(cam.closed)
         self.assertFalse(dispatcher.is_alive())
         self.assertFalse(publisher.is_alive())
@@ -391,7 +403,8 @@ class MaterialIntegrationTests(unittest.TestCase):
         self.assertTrue(cam.closed)
         for worker in managers[-1].workers.values():
             self.assertTrue(worker._closed)
-            self.assertFalse(worker._thread.is_alive())
+            thread = worker if isinstance(worker, threading.Thread) else worker._thread
+            self.assertFalse(thread.is_alive())
             self.assertEqual(worker.error_count, 0)
 
 

@@ -60,6 +60,7 @@
 /* 放料夹爪角度：在User/main.c顶部的PLACE_CLAW_CLOSE_DEG/OPEN_DEG修改。 */
 extern const float g_place_claw_close_deg;
 extern const float g_place_claw_open_deg;
+extern const float g_straight_speed_scale; /* main.c的STRAIGHT_SPEED_SCALE，1.0保持当前直行巡航上限 */
 
 /* 四轮速度直控：s1~s4 为带符号转速(RPM)，正负即方向，自动查表定方向位并限幅。
    一次调用把四个电机全下发了；s1~s4 对应例程的 speed[1]~speed[4] */
@@ -83,8 +84,6 @@ void Motor_MovePulses(const int32_t pulse[MOTOR_NUM]);
 
 /* 立即停止四轮 */
 void Motor_Stop(void);
-/* 视觉靠近完成后，机械夹取完成时调用；当前仅预留接口，不触发机械动作。 */
-void Motor_RDK_GrabDone(void);
 
 /* 使能(true)/失能(false)四轮 */
 void Motor_Enable(bool state);
@@ -97,9 +96,9 @@ enum { MOTOR_GRAB_FAULT_NONE, MOTOR_GRAB_FAULT_LIFT, MOTOR_GRAB_FAULT_BELT,
 typedef struct
 {
     uint8_t pick, step, reason;
-    int16_t rm_angle;     /* ARM故障时RM实际角度(deg) */
-    int16_t rm_target;    /* ARM故障时RM目标角度(deg) */
-    uint8_t rm_ready;     /* ARM故障时RM反馈有效性 */
+    uint8_t rm_status;    /* ARM故障时地址7的驱动状态字 */
+    uint16_t rm_target;   /* ARM故障时夹爪轴目标脉冲 */
+    uint8_t rm_ready;     /* 夹爪轴反馈有效性 */
 } MotorGrabFault_t;
 /* 原料区故障快照：物料/步骤从1起；步骤0表示抓取前准备或等RDK。 */
 void Motor_GrabGetFault(MotorGrabFault_t *out);

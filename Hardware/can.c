@@ -1,6 +1,7 @@
 #include "can.h"
 #include "lift_zdt.h"
 #include "belt_zdt.h"
+#include "arm_zdt.h"
 
 /**********************************************************
 ***	ZDT_X57步进闭环控制例程
@@ -27,6 +28,7 @@ void CAN2_RX0_IRQHandler(void)
 	can.rxFrameFlag = true;
 	Lift_ZDT_OnCanRx(&can.CAN_RxMsg);
 	Belt_ZDT_OnCanRx(&can.CAN_RxMsg);
+	Arm_ZDT_OnCanRx(&can.CAN_RxMsg);
 }
 
 /**

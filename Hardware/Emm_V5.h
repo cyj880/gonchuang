@@ -68,11 +68,11 @@ void Emm_V5_Restore_Motor(uint8_t addr);
 // 多电机命令（Y42）
 void Emm_V5_Multi_Motor_Cmd(uint8_t addr);
 // 电机使能控制
-void Emm_V5_En_Control(uint8_t addr, bool state, bool snF);
+uint8_t Emm_V5_En_Control(uint8_t addr, bool state, bool snF);
 // 速度模式控制
 void Emm_V5_Vel_Control(uint8_t addr, uint8_t dir, uint16_t vel, uint8_t acc, bool snF);
 // 位置模式控制
-void Emm_V5_Pos_Control(uint8_t addr, uint8_t dir, uint16_t vel, uint8_t acc, uint32_t clk, bool raF, bool snF);
+uint8_t Emm_V5_Pos_Control(uint8_t addr, uint8_t dir, uint16_t vel, uint8_t acc, uint32_t clk, bool raF, bool snF);
 // 让电机立即停止运动
 void Emm_V5_Stop_Now(uint8_t addr, bool snF);
 /* One-shot position hold; requires Emm firmware motion mode 02 support. */

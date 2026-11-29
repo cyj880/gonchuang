@@ -160,12 +160,13 @@ class StateMachineTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             grasp.GraspParams(required_low_speed_frames=0)
         p = grasp.GraspParams()
-        self.assertTrue(p.in_region((320, 240)))
+        self.assertTrue(p.in_region((320, 360)))
         self.assertFalse(p.in_region((100, 240)))
-        # 三抓取区：近端(320,320) 260x200 / 左远端(150,160) / 右远端(490,160)
-        self.assertEqual(p.region_of((320, 240)), grasp.REGION_NEAR)
-        self.assertEqual(p.region_of((150, 160)), grasp.REGION_LEFT)
-        self.assertEqual(p.region_of((490, 160)), grasp.REGION_RIGHT)
+        # 三抓取区（2026-11-16 现场微调默认值）：近端(320,360) 180x160 /
+        # 左远端(180,160) / 右远端(460,160) 各 170x160
+        self.assertEqual(p.region_of((320, 360)), grasp.REGION_NEAR)
+        self.assertEqual(p.region_of((180, 160)), grasp.REGION_LEFT)
+        self.assertEqual(p.region_of((460, 160)), grasp.REGION_RIGHT)
         self.assertEqual(p.region_of((320, 100)), grasp.REGION_NONE)
         self.assertEqual(tuple(r[0] for r in p.regions()),
                          (grasp.REGION_NEAR, grasp.REGION_LEFT,
@@ -423,7 +424,7 @@ class GraspWorkerTests(unittest.TestCase):
             worker = MaterialModeWorker(CalibratedUndistorter(), str(path), True)
             try:
                 worker.start_mode(color=1)
-                image = material_image()
+                image = material_image(center=(320, 360))  # 近端区内静止
                 start = time.monotonic_ns()
                 for i in range(13):
                     source = start + i * 100_000_000
@@ -438,7 +439,7 @@ class GraspWorkerTests(unittest.TestCase):
                 self.assertFalse(result['grasp_ready'], result.get('reason'))
                 self.assertEqual(result['state'], grasp.STATE_WAITING_MOTION)
                 self.assertTrue(result['in_region'])
-                self.assertLess(math.dist(result['grasp_center'], (400, 240)), 2)
+                self.assertLess(math.dist(result['grasp_center'], (320, 360)), 2)
                 source += 100_000_000
                 worker.submit(np.full_like(image, 180), source)
                 deadline = time.monotonic() + 3
@@ -474,7 +475,6 @@ class GraspWorkerTests(unittest.TestCase):
 
             def feed(frames):
                 for image in frames:
-                    time.sleep(0.08)  # 模拟12.5fps；不能用零间隔帧验证运动/停稳。
                     source = time.monotonic_ns()
                     worker.submit(image, source)
                     deadline = time.monotonic() + 2
@@ -494,7 +494,8 @@ class GraspWorkerTests(unittest.TestCase):
 
             try:
                 manager.request_mode('material_track 1')   # 颜色命令开启周期
-                feed(cycle_frames((400, 412, 424), 424))   # 近端区(1)停稳
+                # 近端区（2026-11-16 调整后 x 230~410、y 280~440）内停稳
+                feed(cycle_frames((320, 332, 344), 344, y=360))
                 deadline = time.monotonic() + 2
                 while handle.write.call_count < 2 and \
                         time.monotonic() < deadline:

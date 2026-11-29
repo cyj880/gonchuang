@@ -12,12 +12,16 @@
 #define RDK_MODE_ALL_MATERIALS 0x02u /* 全物料识别 */
 #define RDK_MODE_TURNTABLE 0x04u
 #define RDK_MODE_STACK  0x05u        /* 码垛识别 */
+#define RDK_MODE_QR     0x06u
+#define RDK_QR_RESULT   0x19u
+#define RDK_QR_FRAME_LEN (7u + RDK_QR_DIGITS)
 #define RDK_STACK_CMD   0x14u        /* RDK→STM32: 码垛单中心点(LEN固定7) */
 #define RDK_RING_RESULT 0x12u
 #define RDK_RING_IDENTIFIED 0x13u
 #define RDK_GRAB_CMD    0x11u       /* RDK→STM32: 物料状态帧 LEN=3(STATE,COLOR,REGION), 停稳期间10Hz持续 */
 #define RDK_GRAB_ACK_CMD 0x18u      /* RDK→STM32: 追踪命令应答 ACK(LEN=1 COLOR), 与UART7 0x18舵机帧同号不同串口 */
 #define RDK_PARTIAL_TIMEOUT_MS 50u
+#define RDK_QR_RETRY_MS 300u
 #define RDK_MODE_RETRY_MS 500u /* 首个对应模式的有效结果前持续重发；只用RTOS tick */
 
 static volatile uint8_t  rdk_enabled;
@@ -46,6 +50,13 @@ static RDK_RingResult ring_result;
 static RDK_StackResult stack_result; /*同ring_result: 临界区/ISR内访问, 非volatile*/
 static TickType_t ring_last_tick;
 static TickType_t stack_last_tick;
+static volatile uint8_t rdk_qr_enabled;
+static volatile uint8_t rdk_qr_ready;
+static volatile uint8_t rdk_qr_seen; /* 一次扫码只锁存首个有效结果 */
+static uint8_t rdk_qr_digits[RDK_QR_DIGITS];
+static volatile uint32_t rdk_qr_frames;
+static volatile TickType_t rdk_qr_last_tick;
+static TickType_t rdk_qr_tx_tick; /* Start/Poll 均由电机任务调用。 */
 static uint8_t rx_buf[32];
 static uint8_t rx_index;
 static TickType_t rx_last_tick;
@@ -189,7 +200,7 @@ static void rdk_rx_drop(uint8_t count)
 static void rdk_rx_byte(uint8_t byte, TickType_t now)
 {
     if (!rdk_enabled && !rdk_ring_enabled &&
-        !rdk_stack_enabled && !rdk_grab_arm_enabled)
+        !rdk_stack_enabled && !rdk_grab_arm_enabled && !rdk_qr_enabled)
     { rx_index = 0; return; }
     if (rx_index && now - rx_last_tick > pdMS_TO_TICKS(RDK_PARTIAL_TIMEOUT_MS))
     {
@@ -222,6 +233,46 @@ static void rdk_rx_byte(uint8_t byte, TickType_t now)
             rdk_valid_frames++;
             if (rdk_first_mode == RDK_MODE_TURNTABLE) rdk_first_pending = 0;
             rdk_rx_drop(7);
+        }
+        else if (rdk_qr_enabled && rx_buf[0] == 0xAAu)
+        {
+            uint8_t i, check = RDK_QR_RESULT + RDK_QR_DIGITS;
+            if (rx_index < 2u) return;
+            if (rx_buf[1] != 0x55u) { rdk_rx_drop(1); continue; }
+            if (rx_index < 3u) return;
+            if (rx_buf[2] != RDK_QR_RESULT) { rdk_rx_drop(1); continue; }
+            if (rx_index < 4u) return;
+            if (rx_buf[3] != RDK_QR_DIGITS)
+            {
+                rdk_errors++;
+                rdk_rx_drop(1);
+                continue;
+            }
+            if (rx_index < RDK_QR_FRAME_LEN) return;
+            for (i = 0; i < RDK_QR_DIGITS; i++)
+            {
+                uint8_t digit = rx_buf[4u + i];
+                if (digit < '1' || digit > '6') break;
+                check += digit;
+            }
+            if (i != RDK_QR_DIGITS || rx_buf[4u + RDK_QR_DIGITS] != check ||
+                rx_buf[RDK_QR_FRAME_LEN - 2u] != 0x0Du ||
+                rx_buf[RDK_QR_FRAME_LEN - 1u] != 0x0Au)
+            {
+                rdk_errors++;
+                rdk_rx_drop(1);
+                continue;
+            }
+            if (!rdk_qr_seen)
+            {
+                memcpy(rdk_qr_digits, rx_buf + 4, sizeof rdk_qr_digits);
+                rdk_qr_last_tick = now;
+                rdk_qr_seen = 1;
+                rdk_qr_frames++;
+                rdk_qr_ready = 1;
+            }
+            rdk_valid_frames++;
+            rdk_rx_drop(RDK_QR_FRAME_LEN);
         }
         else if (rdk_grab_arm_enabled && rx_buf[0] == 0xAAu)
         {
@@ -357,12 +408,52 @@ void RDK_Center_Enable(uint8_t enable)
     rdk_enabled = enable ? 1 : 0;
     rdk_ring_enabled = 0;
     rdk_stack_enabled = 0;
+    rdk_qr_enabled = rdk_qr_ready = 0;
     RDK_GrabArmEnable(0, 0); /* 切换视觉通道也清旧抓取锁存。 */
     memset(&ring_result, 0, sizeof(ring_result));
     memset(&stack_result, 0, sizeof(stack_result));
     rx_index = 0;
     taskEXIT_CRITICAL();
 }
+
+void RDK_Qr_Start(void)
+{
+    RDK_Center_Enable(0);
+    RDK_Center_Clear();
+    taskENTER_CRITICAL();
+    rdk_qr_seen = 0;
+    rdk_qr_tx_tick = xTaskGetTickCount();
+    rdk_qr_enabled = 1;
+    taskEXIT_CRITICAL();
+    rdk_send_mode(RDK_MODE_QR);
+}
+
+void RDK_Qr_Stop(void)
+{
+    if (rdk_qr_enabled) RDK_Center_SendIdle();
+}
+
+uint8_t RDK_Qr_Take(uint8_t digits[RDK_QR_DIGITS])
+{
+    uint8_t ready;
+    taskENTER_CRITICAL();
+    ready = rdk_qr_ready;
+    if (ready)
+    {
+        memcpy(digits, rdk_qr_digits, sizeof rdk_qr_digits);
+        rdk_qr_ready = 0;
+    }
+    taskEXIT_CRITICAL();
+    return ready;
+}
+
+uint8_t RDK_Qr_HasTarget(void)
+{
+    TickType_t received = rdk_qr_last_tick;
+    return rdk_qr_seen && xTaskGetTickCount() - received < pdMS_TO_TICKS(300u);
+}
+
+uint32_t RDK_Qr_Frames(void) { return rdk_qr_frames; }
 
 void RDK_Ring_Start(void)
 {
@@ -543,6 +634,13 @@ void RDK_Center_Poll(void)
     taskEXIT_CRITICAL();
     /* 仅重发模式字节，不清接收缓存/结果、不重启视觉或机械流程。 */
     if (resend && rdk_first_pending) rdk_send_mode(rdk_first_mode);
+    /* seen 由接收中断在第一帧完整校验后置位；取走结果也不重新开始重发。 */
+    if (rdk_qr_enabled && !rdk_qr_seen &&
+        now - rdk_qr_tx_tick >= pdMS_TO_TICKS(RDK_QR_RETRY_MS))
+    {
+        rdk_qr_tx_tick = now;
+        rdk_send_mode(RDK_MODE_QR);
+    }
 }
 
 uint8_t RDK_VisionWaitingFirst(void) { return rdk_first_pending; }
@@ -579,7 +677,7 @@ void RDK_Center_GetDiagnostics(RDK_CenterDiagnostics *out)
     out->valid_frames = rdk_valid_frames;
     out->errors = rdk_errors;
     out->overruns = rdk_overruns;
-    out->enabled = (uint8_t)(rdk_enabled || rdk_ring_enabled || rdk_grab_arm_enabled);
+    out->enabled = (uint8_t)(rdk_enabled || rdk_ring_enabled || rdk_grab_arm_enabled || rdk_qr_enabled);
     taskEXIT_CRITICAL();
 }
 

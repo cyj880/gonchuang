@@ -25,20 +25,20 @@
 <label for="batch">本次抓取批次</label><select id="batch"><option value="1">第一批：156</option><option value="2">第二批：516</option></select>
 <p id="order" class="note"></p>
 <div class="row"><button id="start" class="primary" disabled>一键启动原料区</button><button id="abort" class="stop" disabled>立即中止 06</button></div>
-<div id="status" class="status" role="status">连接UART7对应串口后即可启动。请使用Chrome或Edge。</div>
+<div id="status" class="status" role="status">连接UART7对应串口后即可启动。电脑用 Chrome/Edge（Web Serial），手机用 Chrome（自动走 WebUSB）。</div>
 <p class="note">main.c的IMU_Select：0=HWT101（当前选择，TX接PG9、共地，上位机已设100Hz，STM32只接收，等HWT:READY）；1=轮趣（TX接PG9，原921600，等LQ :READY）。共地、仅接所选一款，修改后重新编译上电。网页串口仍为UART7 115200。原料区调试完成后保持停车；重新开始前先点“立即中止”解除本页运行锁。车载屏可查看流程与 no next 具体原因。</p>
 </section>
 <section class="card">
 <h2 style="margin-top:0;font-size:19px">本次执行流程</h2>
-<p class="note">原料区角度保持本次标定：夹紧87.5°、张开25°，270°槽位30°/150°/270°。本轮非原料区夹爪加8°调整不叠加到本页流程。</p>
+<p class="note">原料区夹紧93°，到站张开25°，入槽松爪20°。270°槽位为30°/150°/270°。</p>
 <ol>
-<li>当前朝向记为90°；A槽30°，同步带7040、RM455°、丝杆2000脉冲准备，夹爪25°张开；丝杆优先到位反馈，最多等1秒。</li>
+<li>当前朝向记为90°；A槽30°，同步带7040、夹爪轴3010脉冲、丝杆2000脉冲准备，夹爪25°张开；丝杆优先到位反馈，最多等1秒。</li>
 <li>视觉中心定位到(320,240)±3像素；停车100ms建立四轮位置保持后，仅RM转到435°，丝杆保持2000，取消丝杆21000指令及等待。</li>
 <li>只发送一次当前颜色，等待新版10字节0x11状态帧：STATE=5、颜色匹配且REGION=1/2/3；首个匹配报告最多等30秒。</li>
-<li>锁存首个匹配区域并自动抓取：1中下同步带7150/RM180°/丝杆22000；2左上同步带6450/RM610°/丝杆22000；3右上同步带7850/RM610°/丝杆22000。首组并行，最多等1秒。</li>
-<li>三区共用：87.5°夹紧等400ms → 仅右上RM单独到450°（到位或最多等1秒，中下/左上跳过）→ 丝杆14200固定等300ms → 同步带1540与RM18°同时下发，最多等800ms → 25°直接张开等100ms。</li>
-<li>前两块：同步带7100、丝杆2000、RM435°同时返回，最多等2秒；270°舵机转下一槽，不等待。然后单发下一块颜色，重新等区域报告。</li>
-<li>第三块：先同时下发同步带1540、丝杆12500、RM18°收起；从下发起满2秒后，270°舵机再回A槽30°，不等舵机反馈，随后继续。采用RTOS tick计时，不阻塞其他任务；三轴提前到位也不提前转舵机。本页独立1E完成后停车；真实路线沿原回位流程继续。</li>
+<li>锁存首个匹配区域并自动抓取：1中下同步带7150/夹爪轴1191脉冲/丝杆22000；2左上同步带6450/夹爪轴4035脉冲/丝杆22000；3右上同步带7850/夹爪轴4035脉冲/丝杆22000。首组并行，夹爪轴确认到位后才继续。</li>
+<li>三区共用：93°夹紧等400ms → 仅右上夹爪轴单独到3572脉冲（确认到位，中下/左上跳过）→ 丝杆14200固定等300ms → 同步带1540与夹爪轴66脉冲同时下发 → 丝杆20000固定等500ms → 20°张开固定等300ms。</li>
+<li>前两块：同步带7100、丝杆2000、夹爪轴2812脉冲同时返回；270°舵机转下一槽，不等待。然后单发下一块颜色，重新等区域报告。</li>
+<li>第三块：先同时下发同步带1540、丝杆12500、夹爪轴66脉冲收起；从下发满100ms且夹爪轴到位后，270°舵机再回A槽30°，不等舵机反馈，随后继续。采用RTOS tick计时，不阻塞其他任务；夹爪轴最多等5秒，未到位报错。本页独立1E完成后停车；真实路线沿原回位流程继续。</li>
 <li>06随时中止并清除记录。等待每块首报告最多30秒，抓取期间使用各动作独立等待时间。旧LEN=2帧不兼容。</li>
 </ol>
 <p class="note">丝杆/同步带只等9F主动到位通知，不进行位置回读；丝杆最多等1秒、同步带最多等2秒，未确认也放行，已确认则提前继续。放行不代表实际到位。RM反馈有效时最多等1.5秒，提前到位则立即继续，未到位也放行；RM反馈失效仍停车并蜂鸣约5秒。屏幕9F:Y/N表示是否收到主动到位帧。舵机槽位只下发角度、不等待反馈。</p>
@@ -61,7 +61,190 @@ function feed(bytes){rx.push(...bytes);while(rx.length){if(rx[0]!==170){rx.shift
 function write(bytes){const selected=port;const job=txChain.catch(()=>{}).then(async()=>{if(!selected||selected!==port||!reading)throw Error('串口已断开');const w=selected.writable.getWriter();try{await w.write(new Uint8Array(bytes));log('TX '+hex(bytes))}finally{w.releaseLock()}});txChain=job;return job}
 async function command(bytes){if(pending)throw Error('上一条指令尚未确认');let waiter;const ack=new Promise((resolve,reject)=>{waiter={frame:bytes,resolve,reject,timer:setTimeout(()=>{if(pending===waiter){pending=null;reject(Error('3秒内未收到车端确认，请看车载屏；本页不会自动重发启动指令'))}},3000)};pending=waiter});const sent=write(bytes).catch(e=>{cancelPending(e);throw e});await Promise.all([sent,ack])}
 async function readLoop(selected){try{reader=selected.readable.getReader();while(reading&&port===selected){const result=await reader.read();if(result.done)break;feed(result.value)}}catch(e){log('接收结束：'+e.message)}finally{if(reader){reader.releaseLock();reader=null}reading=false;cancelPending(Error('串口断开'));if(port===selected){try{await txChain}catch(e){}try{await selected.close()}catch(e){}port=null;$('connection').textContent='已断开';controls()}}}
-$('connect').onclick=async()=>{if(port||busy)return;busy=true;controls();try{if(!navigator.serial)throw Error('需要使用Chrome或Edge打开本页');const selected=await navigator.serial.requestPort();await selected.open({baudRate:Number($('baud').value),dataBits:8,stopBits:1,parity:'none',flowControl:'none'});port=selected;reading=true;rx=[];running=false;$('connection').textContent='已连接 @115200';status('已连接，可以启动原料区。');readLoop(selected)}catch(e){status(e.message)}finally{busy=false;controls()}};
+/* ---------------- WebUSB 串口桥（安卓 Chrome 无 Web Serial 时自动使用） ----------------
+   芯片控制传输与分频算法参照 Linux 内核驱动 ch341.c / cp210x.c / ftdi_sio.c / cdc-acm.c */
+const USB_DEV={requestType:'vendor',recipient:'device'};
+const USB_IF={requestType:'vendor',recipient:'interface'};
+const u16=n=>new Uint8Array([n&255,(n>>8)&255]);
+const u32=n=>new Uint8Array([n&255,(n>>8)&255,(n>>16)&255,(n>>24)&255]);
+const hex4=n=>(n>>>0).toString(16).padStart(4,'0').toUpperCase();
+let usbDev=null,usbName='';
+function ch341Divisor(speed,limited){
+  const CLKRATE=48000000,clkDiv=(ps,fact)=>1<<(12-3*ps-fact);
+  const minRates=[0,1,2,3].map(ps=>CLKRATE/(clkDiv(ps,1)*512));
+  speed=Math.min(Math.max(speed,46),1500000);
+  let fact=1,ps;
+  for(ps=3;ps>=0;ps--) if(speed>minRates[ps]) break;
+  if(ps<0) throw {name:'Unsupported',message:'CH340 不支持该波特率'};
+  let clk=clkDiv(ps,fact);
+  let div=Math.floor(CLKRATE/(clk*speed));
+  if(div<9||div>255||(ps<3&&limited)){ div=Math.floor(div/2); clk*=2; fact=0; }
+  if(div<2) throw {name:'Unsupported',message:'CH340 不支持该波特率'};
+  if(16*CLKRATE/(clk*div)-16*speed>=16*speed-16*CLKRATE/(clk*(div+1))) div++;
+  if(fact===1&&div%2===0){ div/=2; fact=0; }
+  return ((0x100-div)<<8)|(fact<<2)|ps;
+}
+const CP210X_AN205=[[56,300],[600,600],[1200,1200],[1800,1800],[2400,2400],[4000,4000],
+  [4800,4803],[7200,7207],[9600,9612],[14400,14428],[16000,16062],[19200,19250],
+  [28800,28912],[38400,38601],[51200,51558],[56000,56280],[57600,58053],[64000,64111],
+  [76800,77608],[115200,117028],[128000,129347],[153600,156868],[230400,237832],
+  [250000,254234],[256000,273066],[460800,491520],[500000,567138],[576000,670254],[921600,Infinity]];
+function ftdiDivisor(baud,hiSpeed){
+  const frac=[0,3,2,4,1,5,6,7];
+  const d3=Math.round((hiSpeed?8*120000000:48000000)/(hiSpeed?10:2)/baud);
+  let div=(d3>>3)|(frac[d3&7]<<14);
+  if(div===1) div=0; else if(div===0x4001) div=1;
+  return hiSpeed?div|0x20000:div;
+}
+function usbBulkEndpoints(intf){
+  const eps={in:null,out:null};
+  for(const alt of intf.alternates)
+    for(const ep of alt.endpoints)
+      if(ep.type==='bulk') eps[ep.direction==='in'?'in':'out']=ep.endpointNumber;
+  return eps;
+}
+function usbIdentify(d,baud){
+  const v=d.vendorId,p=d.productId,vidpid=hex4(v)+':'+hex4(p);
+  const ctl=(setup,request,value,index,data)=>d.controlTransferOut({...setup,request,value,index},data);
+  const useInterface=(num,epSrc)=>{
+    const eps=usbBulkEndpoints(epSrc);
+    if(eps.in===null||eps.out===null) throw {name:'Unsupported',message:'USB 串口设备缺少批量端点'};
+    return {claim:[num],epIn:eps.in,epOut:eps.out};
+  };
+  const intfs=d.configuration?d.configuration.interfaces:[];
+  const cdcCtl=intfs.find(i=>i.alternates[0].interfaceClass===0x02);
+  const cdcData=intfs.find(i=>i.alternates[0].interfaceClass===0x0a);
+  if(v===0x1a86&&(p===0x7523||p===0x5523||p===0x55d4)){
+    return {name:(p===0x55d4?'CH9102':p===0x5523?'CH341':'CH340')+' ('+vidpid+')',
+      async setup(){
+        let version=0x27,limited=false;
+        try{const r=await d.controlTransferIn({...USB_DEV,request:0x5f,value:0,index:0},2);version=r.data.getUint8(0);}catch(e){}
+        try{await d.controlTransferIn({...USB_DEV,request:0x95,value:0x0005,index:0},2);}catch(e){limited=true;}
+        await ctl(USB_DEV,0xa1,0,0);
+        let val=ch341Divisor(baud,limited);
+        if(version>0x27) val|=0x80;
+        await ctl(USB_DEV,0x9a,0x1312,val);
+        if(version>=0x30) await ctl(USB_DEV,0x9a,0x2518,0xc3);
+        await ctl(USB_DEV,0xa4,0x9f,0);
+        await ctl(USB_DEV,0x9a,0x2727,0);
+        return useInterface(0,intfs[0]);
+      }};
+  }
+  if(v===0x10c8||(v===0x10c4&&(p&0xfff0)===0xea60)){
+    return {name:'CP210x ('+vidpid+')',
+      async setup(){
+        await ctl(USB_IF,0x00,0x0001,0);
+        const rate=baud>=1000000?baud:CP210X_AN205.find(r=>baud<=r[1])[0];
+        try{
+          await ctl(USB_IF,0x1e,0,0,u32(rate));
+        }catch(e){
+          const div=Math.round(0x38417100/baud);
+          if(div>0xffff) throw e;
+          await ctl(USB_IF,0x01,0,0,new Uint8Array([0x30,0x00,...u16(div)]));
+        }
+        await ctl(USB_IF,0x03,0,0,u16(0x0800));
+        await ctl(USB_IF,0x13,0,0,new Uint8Array([...u32(0x01),...u32(0x40),0,0,0,0,0,0,0,0]));
+        await ctl(USB_IF,0x09,0,0); await ctl(USB_IF,0x0a,0,0);
+        await ctl(USB_IF,0x07,0,0,u16(0x0303));
+        return useInterface(0,intfs[0]);
+      }};
+  }
+  if(v===0x0403){
+    return {name:'FTDI FT232 ('+vidpid+')',
+      async setup(){
+        const hi=p===0x6011||p===0x6014||(p===0x6010&&d.deviceVersion>=0x0600);
+        const div=ftdiDivisor(baud,hi);
+        await ctl(USB_DEV,0x00,0,0);
+        await ctl(USB_DEV,0x03,div&0xffff,(div>>16)&0xff);
+        await ctl(USB_DEV,0x04,8,0);
+        await ctl(USB_DEV,0x02,0,0);
+        await ctl(USB_DEV,0x06,0,0); await ctl(USB_DEV,0x07,0,0);
+        await ctl(USB_DEV,0x09,1,0);
+        await ctl(USB_DEV,0x01,0x0303,0);
+        return useInterface(0,intfs[0]);
+      }};
+  }
+  if(cdcCtl){
+    return {name:'CDC-ACM ('+vidpid+')',
+      async setup(){
+        const ctlNum=cdcCtl.interfaceNumber;
+        const data=cdcData?usbBulkEndpoints(cdcData):usbBulkEndpoints(cdcCtl);
+        await d.controlTransferOut({requestType:'class',recipient:'interface',request:0x20,value:0,index:ctlNum},
+          new Uint8Array([...u32(baud),0,0,8]));
+        await d.controlTransferOut({requestType:'class',recipient:'interface',request:0x22,value:0x0003,index:ctlNum});
+        if(data.in===null||data.out===null) throw {name:'Unsupported',message:'USB 串口设备缺少批量端点'};
+        return {claim:[ctlNum,...(cdcData?[cdcData.interfaceNumber]:[])],epIn:data.in,epOut:data.out};
+      }};
+  }
+  if(v===0x067b) return {name:'',unsupported:'暂不支持 PL2303 芯片，请换 CH340 或 CP2102 的线'};
+  return {name:'',unsupported:'无法识别的 USB 串口芯片，请换 CH340 / CP2102 / FT232 的线'};
+}
+async function usbClose(){const d=usbDev;usbDev=null;usbName='';if(d){try{await d.close();}catch(e){}}}
+function usbWrapPort(dev){
+  let cancelled=false;
+  return {
+    kind:'usb',
+    readable:{getReader(){
+      cancelled=false;
+      return {
+        read:async()=>{
+          for(;;){
+            if(cancelled) return {value:undefined,done:true};
+            let r;
+            try{r=await dev.read();}
+            catch(e){if(cancelled) return {value:undefined,done:true}; throw e;}
+            if(r.data&&r.data.byteLength) return {value:r.data,done:false};
+          }
+        },
+        cancel:async()=>{cancelled=true;},
+        releaseLock(){}
+      };
+    }},
+    writable:{getWriter(){return {write:data=>dev.write(new Uint8Array(data)),releaseLock(){}};}},
+    close:async()=>{cancelled=true;await usbClose();}
+  };
+}
+async function usbOpen(baud){
+  if(!navigator.usb||typeof navigator.usb.requestDevice!=='function')
+    throw {name:'NoUsb',message:'当前浏览器不支持 WebUSB。请用 Chrome 打开本页'};
+  const device=await navigator.usb.requestDevice({filters:[]});
+  const chip=usbIdentify(device,baud);
+  const vidpid=hex4(device.vendorId)+':'+hex4(device.productId);
+  if(chip.unsupported) throw {name:'Unsupported',message:chip.unsupported+' ('+vidpid+')'};
+  try{
+    await device.open();
+    if(device.configuration===null) await device.selectConfiguration(1);
+    const s=await chip.setup();
+    for(const n of s.claim) await device.claimInterface(n);
+    usbDev=device; usbName=chip.name;
+    return usbWrapPort({read:()=>device.transferIn(s.epIn,1024),write:bytes=>device.transferOut(s.epOut,bytes)});
+  }catch(e){
+    try{await device.close();}catch(e2){}
+    throw e;
+  }
+}
+function usbErrText(e){
+  const s=String(e&&e.message||e);
+  if(/claim interface/i.test(s)) return '系统已占用该串口芯片，网页无法接管。请关闭正在使用它的 App，或换 CP2102 芯片的线';
+  if(e&&e.name==='SecurityError') return '没有权限访问 USB 设备';
+  if(e&&e.name==='NoUsb') return e.message;
+  return s;
+}
+async function openAnyPort(baud){
+  if(navigator.serial){
+    const p=await navigator.serial.requestPort();
+    await p.open({baudRate:baud,dataBits:8,stopBits:1,parity:'none',flowControl:'none'});
+    return p;
+  }
+  if(navigator.usb&&navigator.usb.requestDevice) return usbOpen(baud);
+  throw Error('当前浏览器不支持网页串口：请用 Chrome / Edge 打开本页');
+}
+if(navigator.usb) navigator.usb.addEventListener('disconnect',e=>{
+  if(!usbDev||e.device!==usbDev) return;
+  usbDev=null;
+  if(port){ port=null; reading=false; cancelPending(Error('USB 设备已拔出')); $('connection').textContent='已断开'; controls(); status('USB 设备已拔出，连接已断开。'); }
+});
+$('connect').onclick=async()=>{if(port||busy)return;busy=true;controls();try{const baud=Number($('baud').value);const selected=await openAnyPort(baud);port=selected;reading=true;rx=[];running=false;$('connection').textContent='已连接 @'+baud;status('已连接，可以启动原料区。');readLoop(selected)}catch(e){status(usbErrText(e))}finally{busy=false;controls()}};
 $('disconnect').onclick=async()=>{epoch++;reading=false;cancelPending(Error('主动断开'));if(reader)try{await reader.cancel()}catch(e){}status('已断开；断开串口不会自动停止车端动作。');controls()};
 $('start').onclick=async()=>{if(busy||running)return;let digits;try{digits=taskBytes()}catch(e){status(e.message);return}busy=true;const token=++epoch;controls();try{status('正在注入任务码…');await command(frame(0x1B,digits));if(token!==epoch)return;status('正在启动原料区…');running=true;await command(frame(0x1E,[Number($('batch').value)]));if(token!==epoch)return;status('车端已确认启动，当前朝向已记为90°。正在定位并等待三区报告，按区域自动抓取三块，返回后发送下一物料颜色；进度与故障请看车载屏。')}catch(e){if(token===epoch)status(e.message)}finally{busy=false;controls()}};
 $('abort').onclick=async()=>{epoch++;cancelPending(Error('已中止'));busy=true;controls();try{await command(frame(6));running=false;status('车端已确认中止，机构停止，夹爪保持当前角度。')}catch(e){status(e.message)}finally{busy=false;controls()}};
@@ -73,5 +256,6 @@ $('lightApply').onclick=()=>setLight(Number($('lightPct').value));
 $('lightOff').onclick=()=>{$('lightPct').value='0';$('lightValue').textContent='0';return setLight(0)};
 $('task').oninput=preview;$('batch').onchange=preview;preview();controls();
 </script>
+<p class="note">当前RM收臂参数：原料区RM搬运收臂及第三块最终收尾均为10°；两轮粗加工RM取料位、放料后返回位和取回收臂位均为15°；两轮暂存仍18°。路线与共用独立调试入口一致，同步带/丝杆/夹爪及等待逻辑保持。</p>
 </body>
 </html>

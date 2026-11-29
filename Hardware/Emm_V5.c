@@ -151,7 +151,7 @@ void Emm_V5_Multi_Motor_Cmd(uint8_t addr)
   * @param    snF   ：多机同步标志 ，false为不启用，true为启用
   * @retval   地址 + 功能码 + 命令状态 + 校验字节
   */
-void Emm_V5_En_Control(uint8_t addr, bool state, bool snF)
+uint8_t Emm_V5_En_Control(uint8_t addr, bool state, bool snF)
 {
   __IO static uint8_t cmd[16] = {0};
   
@@ -164,7 +164,7 @@ void Emm_V5_En_Control(uint8_t addr, bool state, bool snF)
   cmd[5] =  0x6B;                       // 校验字节
   
   // 发送命令
-  can_SendCmd(cmd, 6);
+  return can_SendCmd(cmd, 6);
 }
 
 /**
@@ -205,7 +205,7 @@ void Emm_V5_Vel_Control(uint8_t addr, uint8_t dir, uint16_t vel, uint8_t acc, bo
   * @param    snF ：多机同步标志 ，false为不启用，true为启用
   * @retval   地址 + 功能码 + 命令状态 + 校验字节
   */
-void Emm_V5_Pos_Control(uint8_t addr, uint8_t dir, uint16_t vel, uint8_t acc, uint32_t clk, bool raF, bool snF)
+uint8_t Emm_V5_Pos_Control(uint8_t addr, uint8_t dir, uint16_t vel, uint8_t acc, uint32_t clk, bool raF, bool snF)
 {
   __IO static uint8_t cmd[16] = {0};
 
@@ -225,7 +225,7 @@ void Emm_V5_Pos_Control(uint8_t addr, uint8_t dir, uint16_t vel, uint8_t acc, ui
   cmd[12] =  0x6B;                      // 校验字节
   
   // 发送命令
-  can_SendCmd(cmd, 13);
+  return can_SendCmd(cmd, 13);
 }
 
 /* Emm mode 02: zero displacement relative to CURRENT actual position.

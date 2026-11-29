@@ -3,14 +3,13 @@
 #include "key_task.h"
 #include "Key.h"
 #include "LED.h"
-#include "lcd_task.h"
 #include "imu.h"
 #include "motor_task.h"
 
 /**
   * 按键任务（源自 STM32F407 例程 key_task.c 移植）
   * 每 10ms 扫描一次 A 板用户按键（PB2，按下为高电平），
-  * 检测到松开沿时：切换 LCD 页面（路线坐标页 <-> 任务码页），
+  * 松开PB2时重新记录陀螺仪零点，
   * 同时翻转板载红色指示灯做按键反馈。
   */
 
@@ -48,10 +47,10 @@ void KeyTask(void *pvParameters)
     }
 }
 
-//按键松开回调函数：切换 LCD 页面（路线坐标页 / 任务码页），并翻转红色指示灯
+// PB2松开：陀螺仪归零。
 static void KEY1_ClickedCallback(void)
 {
-    IMU_SetZero();          /*PB2: 重新记零点(当前朝向=0°)*/
+    IMU_SetZero();
     LED_Red_Toggle();       /*按键反馈，不需要可删掉这一行*/
 }
 

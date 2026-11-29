@@ -1835,8 +1835,8 @@
       <tvExp>0</tvExp>
       <tvExpOptDlg>0</tvExpOptDlg>
       <bDave2>0</bDave2>
-      <PathWithFileName>.\Hardware\arm_m2006.c</PathWithFileName>
-      <FilenameWithoutPath>arm_m2006.c</FilenameWithoutPath>
+      <PathWithFileName>.\Hardware\arm_zdt.c</PathWithFileName>
+      <FilenameWithoutPath>arm_zdt.c</FilenameWithoutPath>
       <RteFlg>0</RteFlg>
       <bShared>0</bShared>
     </File>
@@ -1847,8 +1847,8 @@
       <tvExp>0</tvExp>
       <tvExpOptDlg>0</tvExpOptDlg>
       <bDave2>0</bDave2>
-      <PathWithFileName>.\Hardware\arm_m2006.h</PathWithFileName>
-      <FilenameWithoutPath>arm_m2006.h</FilenameWithoutPath>
+      <PathWithFileName>.\Hardware\arm_zdt.h</PathWithFileName>
+      <FilenameWithoutPath>arm_zdt.h</FilenameWithoutPath>
       <RteFlg>0</RteFlg>
       <bShared>0</bShared>
     </File>

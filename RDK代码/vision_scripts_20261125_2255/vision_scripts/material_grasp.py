@@ -10,6 +10,10 @@
     - 乙路线：同色重臂只清低速证据/测速基线（soft_rearm），保留
       motion_confirmed——盘停后重发命令 ≈0.4s 重攒证据即 READY。
 
+2026-11-16 三区默认值现场微调（用户实机调整）：
+    近端 (320,360) 180x160、左远端 (180,160) 170x160、右远端 (460,160)
+    170x160；运行时仍可用 --grasp-region*/region2*/region3* 参数覆盖。
+
 2026-10-31 修订（cyqm material_pickup_detector 状态机移植适配）：
 停稳判断从"单目标矩心速度门"升级为状态机——固定抓取区（画面中心矩形，
 --grasp-* 可调）+ "先见运动"（开机静止必须等转盘转过才允许判停，用户决定）
@@ -62,20 +66,20 @@ REGION_PRIORITY = (REGION_NEAR, REGION_LEFT, REGION_RIGHT)
 
 @dataclass(frozen=True)
 class GraspParams:
-    # 近端抓取区（REGION 1；2026-11-15 用户定：中心 (320,320)，260x200）
+    # 近端抓取区（REGION 1；2026-11-16 现场微调：中心 (320,360)，180x160）
     region_cx: float = 320.0
-    region_cy: float = 320.0
-    region_w: float = 260.0
-    region_h: float = 200.0
-    # 左远端抓取区（REGION 2；粗略初值，位置尺寸待现场微调）
-    region2_cx: float = 150.0
+    region_cy: float = 360.0
+    region_w: float = 180.0
+    region_h: float = 160.0
+    # 左远端抓取区（REGION 2；2026-11-16 现场调整，--grasp-region2-* 可覆盖）
+    region2_cx: float = 180.0
     region2_cy: float = 160.0
-    region2_w: float = 190.0
+    region2_w: float = 170.0
     region2_h: float = 160.0
-    # 右远端抓取区（REGION 3；粗略初值，位置尺寸待现场微调）
-    region3_cx: float = 490.0
+    # 右远端抓取区（REGION 3；2026-11-16 现场调整，--grasp-region3-* 可覆盖）
+    region3_cx: float = 460.0
     region3_cy: float = 160.0
-    region3_w: float = 190.0
+    region3_w: float = 170.0
     region3_h: float = 160.0
     # 边距防护圈：bbox 触圈的物料视为正在出入画，不参与测速
     edge_margin_px: float = 20.0

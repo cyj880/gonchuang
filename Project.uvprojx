@@ -1065,14 +1065,14 @@
               <FilePath>.\Hardware\rdk_center.h</FilePath>
             </File>
             <File>
-              <FileName>arm_m2006.c</FileName>
+              <FileName>arm_zdt.c</FileName>
               <FileType>1</FileType>
-              <FilePath>.\Hardware\arm_m2006.c</FilePath>
+              <FilePath>.\Hardware\arm_zdt.c</FilePath>
             </File>
             <File>
-              <FileName>arm_m2006.h</FileName>
+              <FileName>arm_zdt.h</FileName>
               <FileType>5</FileType>
-              <FilePath>.\Hardware\arm_m2006.h</FilePath>
+              <FilePath>.\Hardware\arm_zdt.h</FilePath>
             </File>
             <File>
               <FileName>lift_zdt.c</FileName>

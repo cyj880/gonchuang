@@ -3,10 +3,11 @@
 #include "FreeRTOS.h"
 #include "task.h"
 #include "semphr.h"
-#include "arm_m2006.h"
+#include "arm_zdt.h"
 #include "lift_zdt.h"
 #include "belt_zdt.h"
 #include "Light.h"
+#include <string.h>
 
 /* ================= 帧接收状态机（串口中断里逐字节喂入） =================
    当前网页20/21保存应答协议：CRC帧先发布单帧信箱，route_rx_poll任务中保存/回读确认。
@@ -73,7 +74,7 @@ static volatile uint8_t pending_action_code;
 typedef struct {
     uint32_t session;
     uint16_t expected_crc;
-    uint8_t total, verified;
+    uint8_t total, verified, custom, heading;
 } RouteUpload;
 static RouteUpload upload[2];
 static uint8_t upload_rx[ROUTE_UPLOAD_PAYLOAD_MAX], upload_mail[ROUTE_UPLOAD_PAYLOAD_MAX];
@@ -81,6 +82,14 @@ static uint16_t upload_length, upload_index, upload_crc, upload_wire_crc, upload
 static volatile uint8_t upload_pending;
 static void route_upload_poll(void);
 static uint16_t route_cache_crc(uint8_t index);
+
+static uint8_t route_segment_station(const DebugRouteSegment *s)
+{
+    if (s->count == 2u && s->x[0] == s->x[1] && s->y[0] == s->y[1] &&
+        (s->cmd == CMD_ROUTE || s->cmd == ROUTE_CMD_RING_PICK || s->cmd == ROUTE_CMD_RING_PLACE))
+        return s->cmd;
+    return 0;
+}
 static uint16_t route_crc_byte(uint16_t crc, uint8_t byte)
 {
     uint8_t i;
@@ -96,10 +105,39 @@ static SemaphoreHandle_t s_uart7_tx_mutex;
 static StaticSemaphore_t s_uart7_tx_mutex_mem;
 /* 独立亮度信箱，不能覆盖运动/06命令；未处理的连续设置以最后一条为准。 */
 static volatile uint16_t light_request;
+/* 站点身份映射(2026-11-21): [1..4]=位置i(默认布局原料/暂存/粗加工/扫码位)上的身份编号(1原料/2暂存/3粗加工/4扫码)。
+   上电默认=默认布局; 0x25帧应用后更新, 06中止/重新上传不清除(属场地配置)。 */
+static uint8_t stationRoleTable[5] = {0u, 1u, 2u, 3u, 4u};
+static volatile uint32_t role_request;
+uint8_t route_station_role(uint8_t pos)
+{
+    return (pos >= 1u && pos <= 4u) ? stationRoleTable[pos] : 0u;
+}
+/* 常规第二批从当前暂存站位起步。 */
+static uint8_t storage_position(void)
+{
+    uint8_t pos;
+    for (pos = 1u; pos < 4u; ++pos)
+        if (route_station_role(pos) == 2u) break;
+    return pos;
+}
+
+static uint8_t route_storage_at(uint16_t x, uint16_t y)
+{
+    static const uint16_t xy[4][2] = {{1200,1900}, {400,1200}, {1200,400}, {2000,1200}};
+    const uint16_t *point = xy[storage_position() - 1u];
+    return (uint8_t)(x == point[0] && y == point[1]);
+}
+
+/* 独立信箱，参数帧不会占用运动/06命令槽。 */
+static StraightTuneRequest straight_tune_mail;
+static volatile uint8_t straight_tune_pending;
+#define STRAIGHT_TUNE_WRITE_LEN (2u + 4u * STRAIGHT_TUNE_COUNT)
 
 void route_rx_init(void)
 {
     light_request = 0;
+    straight_tune_pending = 0;
     s_uart7_tx_mutex = xSemaphoreCreateMutexStatic(&s_uart7_tx_mutex_mem);
 }     /* [0]=第一批 [1]=第二批 */
 
@@ -134,7 +172,7 @@ typedef enum
 static RxState rx_state = RX_H1;
 static uint8_t rx_cmd, rx_batch, rx_cnt, rx_idx, rx_sum_calc;
 static uint8_t rx_buf[4 * ROUTE_MAX_PT];
-static uint8_t rx_p_dir, rx_p_bytes[9], rx_p_idx, rx_p_len;
+static uint8_t rx_p_dir, rx_p_bytes[STRAIGHT_TUNE_WRITE_LEN], rx_p_idx, rx_p_len;
 static uint8_t rx_act;                                /* 04帧动作码(1前进/2后退/3顺/4逆) */
 
 /* ---- 整帧捕获缓冲: 帧头到帧尾逐字节暂存, 校验通过后整帧原样入回传FIFO ---- */
@@ -190,16 +228,18 @@ void route_rx_byte(uint8_t ch)
         else if (ch == CMD_POS_ADV) { rx_p_idx = 0; rx_p_len = 8; rx_state = RX_P_DATA; }
         else if (ch == CMD_RDK_CENTER) { rx_p_idx = 0; rx_p_len = 2; rx_state = RX_P_DATA; }
         else if (ch == CMD_RING_ALIGN) { rx_p_idx = 0; rx_p_len = 2; rx_state = RX_P_DATA; }
-        else if (ch == CMD_ARM_ANGLE) { rx_p_idx = 0; rx_p_len = 2; rx_state = RX_P_DATA; }
+        else if (ch == CMD_ARM_POS) { rx_p_idx = 0; rx_p_len = 2; rx_state = RX_P_DATA; }
         else if (ch == CMD_LIFT_POS) { rx_p_idx = 0; rx_p_len = 4; rx_state = RX_P_DATA; }
         else if (ch == CMD_SERVO_ANGLE) { rx_p_idx = 0; rx_p_len = 4; rx_state = RX_P_DATA; }
         else if (ch == CMD_BELT_POS) { rx_p_idx = 0; rx_p_len = 4; rx_state = RX_P_DATA; }
         else if (ch == CMD_GRAB_SEQ) { rx_p_idx = 0; rx_p_len = 1; rx_state = RX_P_DATA; }
         else if (ch == CMD_TASK_INJECT) { rx_p_idx = 0; rx_p_len = 6; rx_state = RX_P_DATA; }
         else if (ch == CMD_STATION_RUN) { rx_p_idx = 0; rx_p_len = 1; rx_state = RX_P_DATA; }
+        else if (ch == CMD_STRAIGHT_TUNE) { rx_p_idx = 0; rx_p_len = 2; rx_state = RX_P_DATA; }
         else if (ch == CMD_LIGHT_PWM) { rx_p_idx = 0; rx_p_len = 1; rx_state = RX_P_DATA; }
         else if (ch == CMD_RAW_RUN) { rx_p_idx = 0; rx_p_len = 1; rx_state = RX_P_DATA; }
         else if (ch == CMD_PLACE_SEQ) { rx_p_idx = 0; rx_p_len = 1; rx_state = RX_P_DATA; }
+        else if (ch == CMD_STATION_ROLE) { rx_p_idx = 0; rx_p_len = 4; rx_state = RX_P_DATA; }
         else if (ch == CMD_POS_ABORT || ch == CMD_RUNALL || ch == CMD_STACK_ALIGN)
             rx_state = RX_SUM;                     /*无载荷, 累加和=命令字本身*/
         else if (ch == CMD_DEBUG_RUN) { rx_p_idx = 0; rx_p_len = 1; rx_state = RX_P_DATA; }
@@ -270,6 +310,18 @@ void route_rx_byte(uint8_t ch)
 
     /* 03/05帧载荷: 字节0(方向/子命令) + 4字节参数(小端) 共5字节, 字节0合法性即时校验 */
     case RX_P_DATA:
+        if (rx_cmd == CMD_STRAIGHT_TUNE)
+        {
+            if (rx_p_idx == 0)
+            {
+                if (ch > STRAIGHT_TUNE_RESET) { rx_state = RX_H1; break; }
+                if (ch == STRAIGHT_TUNE_WRITE) rx_p_len = STRAIGHT_TUNE_WRITE_LEN;
+            }
+            rx_p_bytes[rx_p_idx++] = ch;
+            rx_sum_calc += ch;
+            if (rx_p_idx == rx_p_len) rx_state = RX_SUM;
+            break;
+        }
         if (rx_cmd == CMD_LIFT_POS || rx_cmd == CMD_SERVO_ANGLE ||
             rx_cmd == CMD_BELT_POS)
         {
@@ -278,7 +330,7 @@ void route_rx_byte(uint8_t ch)
             if (rx_p_idx == 4) rx_state = RX_SUM;
             break;
         }
-        if (rx_cmd == CMD_ARM_ANGLE)
+        if (rx_cmd == CMD_ARM_POS)
         {
             rx_p_bytes[rx_p_idx++] = ch;
             rx_sum_calc += ch;
@@ -293,6 +345,13 @@ void route_rx_byte(uint8_t ch)
             rx_p_bytes[rx_p_idx++] = ch;
             rx_sum_calc += ch;
             if (rx_p_idx == 2) rx_state = RX_SUM;
+            break;
+        }
+        if (rx_cmd == CMD_STATION_ROLE)
+        {
+            rx_p_bytes[rx_p_idx++] = ch;
+            rx_sum_calc += ch;
+            if (rx_p_idx == 4) rx_state = RX_SUM;
             break;
         }
         if (rx_cmd == CMD_RDK_CENTER)
@@ -352,11 +411,11 @@ void route_rx_byte(uint8_t ch)
         {
             if (rx_cmd == CMD_PULSE || rx_cmd == CMD_POS_GO || rx_cmd == CMD_POS_ADV ||
                 rx_cmd == CMD_CHAIN || rx_cmd == CMD_POS_ABORT || rx_cmd == CMD_RUNALL ||
-                rx_cmd == CMD_STACK_ALIGN ||
+                rx_cmd == CMD_STACK_ALIGN || rx_cmd == CMD_STRAIGHT_TUNE ||
                 rx_cmd == CMD_DEBUG_RUN || rx_cmd == CMD_RDK_CENTER || rx_cmd == CMD_RING_ALIGN ||
-                rx_cmd == CMD_ARM_ANGLE || rx_cmd == CMD_LIFT_POS ||
+                rx_cmd == CMD_ARM_POS || rx_cmd == CMD_LIFT_POS ||
                 rx_cmd == CMD_SERVO_ANGLE || rx_cmd == CMD_BELT_POS ||
-                rx_cmd == CMD_GRAB_SEQ || rx_cmd == CMD_TASK_INJECT || rx_cmd == CMD_PLACE_SEQ || rx_cmd == CMD_RAW_RUN || rx_cmd == CMD_LIGHT_PWM || rx_cmd == CMD_STATION_RUN)
+                rx_cmd == CMD_GRAB_SEQ || rx_cmd == CMD_TASK_INJECT || rx_cmd == CMD_PLACE_SEQ || rx_cmd == CMD_RAW_RUN || rx_cmd == CMD_LIGHT_PWM || rx_cmd == CMD_STATION_RUN || rx_cmd == CMD_STATION_ROLE)
             {
                 /* 位置命令在帧尾通过后再提交（见 RX_T2） */
                 rx_state = RX_T1;
@@ -392,9 +451,31 @@ void route_rx_byte(uint8_t ch)
     case RX_T2:
         if (ch == FRAME_TAIL2)
         {
-            if (rx_cmd == CMD_LIGHT_PWM)
+            if (rx_cmd == CMD_STRAIGHT_TUNE)
+            {
+                if (!straight_tune_pending)
+                {
+                    straight_tune_mail.op = rx_p_bytes[0];
+                    straight_tune_mail.tag = rx_p_bytes[1];
+                    if (straight_tune_mail.op == STRAIGHT_TUNE_WRITE)
+                        memcpy(straight_tune_mail.values, &rx_p_bytes[2], sizeof straight_tune_mail.values);
+                    __DMB();
+                    straight_tune_pending = 1;
+                }
+            }
+            else if (rx_cmd == CMD_LIGHT_PWM)
             {
                 light_request = (uint16_t)(0x100u | rx_p_dir); /* 帧尾通过才发布 */
+            }
+            else if (rx_cmd == CMD_STATION_ROLE)
+            {
+                /* m1..m4=位置1..4的身份编号, 须1..4且互异; 合法才进邮箱应用。 */
+                if (rx_p_bytes[0] >= 1 && rx_p_bytes[0] <= 4 && rx_p_bytes[1] >= 1 && rx_p_bytes[1] <= 4 &&
+                    rx_p_bytes[2] >= 1 && rx_p_bytes[2] <= 4 && rx_p_bytes[3] >= 1 && rx_p_bytes[3] <= 4 &&
+                    rx_p_bytes[0] != rx_p_bytes[1] && rx_p_bytes[0] != rx_p_bytes[2] && rx_p_bytes[0] != rx_p_bytes[3] &&
+                    rx_p_bytes[1] != rx_p_bytes[2] && rx_p_bytes[1] != rx_p_bytes[3] && rx_p_bytes[2] != rx_p_bytes[3])
+                    role_request = (uint32_t)rx_p_bytes[0] | ((uint32_t)rx_p_bytes[1] << 8) |
+                                   ((uint32_t)rx_p_bytes[2] << 16) | ((uint32_t)rx_p_bytes[3] << 24);
             }
             else if (rx_cmd == CMD_PULSE)
             {
@@ -563,14 +644,13 @@ void route_rx_byte(uint8_t ch)
                 if (g_cmd.cnt < 255) g_cmd.cnt++;
                 g_cmd.ready  = 1;
             }
-            else if (rx_cmd == CMD_ARM_ANGLE)
+            else if (rx_cmd == CMD_ARM_POS)
             {
-                int16_t degrees = (int16_t)((uint16_t)rx_p_bytes[0] |
-                                             ((uint16_t)rx_p_bytes[1] << 8));
-                if (degrees < ARM_M2006_MIN_TARGET_DEG || degrees > ARM_M2006_MAX_TARGET_DEG)
+                uint16_t pul = (uint16_t)rx_p_bytes[0] | ((uint16_t)rx_p_bytes[1] << 8);
+                if (pul > ARM_ZDT_MAX_PUL)
                 { rx_state = RX_H1; break; }
-                g_cmd.type = CMD_ARM_ANGLE;
-                g_cmd.param = (uint32_t)(int32_t)degrees;
+                g_cmd.type = CMD_ARM_POS;
+                g_cmd.param = pul;
                 g_cmd.dir = g_cmd.sub = g_cmd.flags = 0;
                 g_cmd.param2 = 0;
                 g_cmd.yaw_target = 0;
@@ -738,12 +818,16 @@ static void route_upload_poll(void)
     if (batch < 1u || batch > 2u || !session) { upload_pending = 0; return; }
     index = batch - 1u;
     if (debug_route_busy[index]) status = 1;
-    else if (op == 0u && n == 10u && seq == 0u && p[7] && p[7] <= ROUTE_DEBUG_SEG_MAX)
+    else if (op == 0u && seq == 0u &&
+             (n == 10u || (n == 11u && p[10] <= 3u && (batch == 2u || p[10] == 0u))) &&
+             p[7] && p[7] <= ROUTE_DEBUG_SEG_MAX)
     {
         uint16_t expected = (uint16_t)p[8] | ((uint16_t)p[9] << 8);
         if (upload[index].session == session)
         {
-            if (upload[index].total != p[7] || upload[index].expected_crc != expected) status = 4;
+            if (upload[index].total != p[7] || upload[index].expected_crc != expected ||
+                upload[index].custom != (n == 11u) ||
+                (n == 11u && upload[index].heading != p[10])) status = 4;
         }
         else
         {
@@ -751,6 +835,8 @@ static void route_upload_poll(void)
             upload[index].total = p[7];
             upload[index].expected_crc = expected;
             upload[index].verified = 0;
+            upload[index].custom = (uint8_t)(n == 11u);
+            upload[index].heading = n == 11u ? p[10] : 0u;
             debug_segment_count[index] = debug_upload_error[index] = 0;
             debug_read_segment[index] = 0; debug_read_point[index] = 1;
             route_upload_action[index] = route_upload_segment[index] = route_upload_active[index] = 0;
@@ -761,8 +847,11 @@ static void route_upload_poll(void)
     else if (op == 1u && n >= 18u)
     {
         uint8_t count = p[9];
+        uint8_t ring_job = (uint8_t)(p[8] == ROUTE_CMD_RING_PICK || p[8] == ROUTE_CMD_RING_PLACE);
         if (!seq || seq > upload[index].total || count < 2u || count > ROUTE_MAX_PT ||
-            n != 10u + 4u * count || p[7] < 1u || p[7] > 4u || (p[8] != 1u && p[8] != 3u)) status = 4;
+            n != 10u + 4u * count || p[7] < 1u || p[7] > 4u ||
+            (p[8] != CMD_ROUTE && p[8] != CMD_ROUTE45 && !ring_job) ||
+            (ring_job && (!upload[index].custom || count != 2u || p[7] == CMD_ACT_BACK))) status = 4;
         else if (seq > debug_segment_count[index] + 1u) status = 3;
         else
         {
@@ -771,7 +860,9 @@ static void route_upload_poll(void)
             uint16_t first_x = (uint16_t)p[10] | ((uint16_t)p[11] << 8);
             uint16_t first_y = (uint16_t)p[12] | ((uint16_t)p[13] << 8);
             if (duplicate && (s->action != p[7] || s->cmd != p[8] || s->count != count)) status = 4;
-            if (seq == 1u && ((batch == 2u && (first_x != 400u || first_y != 1200u)) ||
+            if (ring_job && (p[10] != p[14] || p[11] != p[15] || p[12] != p[16] || p[13] != p[17])) status = 4;
+            if (seq == 1u && ((batch == 2u && !upload[index].custom &&
+                !route_storage_at(first_x, first_y)) ||
                 (batch == 1u && (first_x != 2200u || (first_y != 2200u && first_y != 200u))))) status = 4;
             if (seq > 1u)
             {
@@ -846,6 +937,41 @@ void route_rx_poll(void)
         Light_SetPercent((uint8_t)request);
         cmd_tx_ack(&ack); /* 实际应用后ACK，ISR不发送、不控制PWM。 */
     }
+    if (role_request != 0u)
+    {
+        ZbeeCmd ack = {0};
+        uint32_t pack = role_request;
+        uint8_t m1 = (uint8_t)pack, m2 = (uint8_t)(pack >> 8);
+        uint8_t m3 = (uint8_t)(pack >> 16), m4 = (uint8_t)(pack >> 24);
+        role_request = 0;
+        taskENTER_CRITICAL();
+        if ((debug_route_busy[0] || debug_route_busy[1]) &&
+            (stationRoleTable[1] != m1 || stationRoleTable[2] != m2 ||
+             stationRoleTable[3] != m3 || stationRoleTable[4] != m4))
+        {
+            taskEXIT_CRITICAL();
+            return;
+        }
+        if (stationRoleTable[1] != m1 || stationRoleTable[2] != m2 ||
+            stationRoleTable[3] != m3 || stationRoleTable[4] != m4)
+        {
+            /* 已上传路线的作业航向按旧布局生成，变更后必须重传。 */
+            route_upload_action[0] = route_upload_action[1] = 0;
+            route_upload_segment[0] = route_upload_segment[1] = 0;
+            /* 使还在上传的旧布局会话一并失效。 */
+            upload[0].verified = upload[1].verified = 0;
+            upload[0].session = upload[1].session = 0;
+            debug_segment_count[0] = debug_segment_count[1] = 0;
+        }
+        stationRoleTable[1] = m1;
+        stationRoleTable[2] = m2;
+        stationRoleTable[3] = m3;
+        stationRoleTable[4] = m4;
+        taskEXIT_CRITICAL();
+        ack.type = CMD_STATION_ROLE;
+        ack.param = pack;
+        cmd_tx_ack(&ack); /* 映射已应用后原样ACK（任务上下文，与0x1F同模式）。 */
+    }
     route_upload_poll(); /* 存储/校验/ACK均在任务处理，UART7 ISR不等待。 */
     if (rx_state != RX_H1)
     {
@@ -881,14 +1007,26 @@ uint8_t   route_ready(uint8_t batch)         { return g_route[batch - 1].ready; 
 void      route_clear_ready(uint8_t batch)   { g_route[batch - 1].ready = 0; }
 RouteFrame* route_get(uint8_t batch)         { return &g_route[batch - 1]; }
 
-uint8_t route_upload_processing(void) { return upload_pending; }
+uint8_t route_upload_processing(void) { return (uint8_t)(upload_pending || role_request); }
+
+uint8_t route_debug_custom(uint8_t batch) { return upload[batch - 1u].custom; }
+uint16_t route_debug_start_heading(uint8_t batch)
+{
+    static const uint16_t storage_yaw[4] = {90, 0, 270, 180};
+    if (batch == 2u && !upload[1].custom) return storage_yaw[storage_position() - 1u];
+    return 90u * upload[batch - 1u].heading;
+}
 
 uint8_t route_debug_take(uint8_t batch)
 {
     uint8_t i, ready = 1;
     if (batch < 1 || batch > 3) return 0;
-    if (upload_pending) return 0; /* 上传任务尚未完成：不得与缓存写入竞争。 */
     taskENTER_CRITICAL();
+    if (upload_pending || role_request)
+    {
+        taskEXIT_CRITICAL();
+        return 0;
+    }
     for (i = 0; i < 2; i++)
         if ((batch & (1u << i)) &&
             !(route_upload_action[i] && route_upload_segment[i] &&
@@ -898,11 +1036,12 @@ uint8_t route_debug_take(uint8_t batch)
         if ((batch & (1u << i)) && upload[i].session &&
             (!upload[i].verified || debug_segment_count[i] != upload[i].total ||
              route_cache_crc(i) != upload[i].expected_crc)) ready = 0;
-    /*第二批起点必须为暂存区；连跑还要求第一批上传终点与其衔接。*/
+    /* 连跑时第二批起点必须与第一批终点衔接。常规旧协议保留固定暂存位。 */
     if (ready && (batch & 2u))
     {
         DebugRouteSegment *first = &debug_segments[1][0];
-        if (first->x[0] != 400 || first->y[0] != 1200) ready = 0;
+        if (!upload[1].custom && !route_storage_at(first->x[0], first->y[0])) ready = 0;
+        if (batch == 3u && upload[0].custom != upload[1].custom) ready = 0;
         if (ready && batch == 3)
         {
             DebugRouteSegment *last = &debug_segments[0][debug_segment_count[0] - 1];
@@ -956,8 +1095,7 @@ static uint8_t route_debug_read(uint8_t batch, RouteDebugLeg *leg, uint8_t consu
         {
             leg->action = (point == 1) ? s->action :
                           (s->action == CMD_ACT_BACK ? CMD_ACT_BACK : CMD_ACT_FWD);
-            leg->station = (uint8_t)(s->cmd == CMD_ROUTE && s->count == 2 &&
-                                    s->x[0] == s->x[1] && s->y[0] == s->y[1]);
+            leg->station = route_segment_station(s);
             leg->from_x = s->x[point - 1];
             leg->from_y = s->y[point - 1];
             leg->to_x = s->x[point];
@@ -1032,8 +1170,7 @@ void route_debug_status(uint8_t batch, RouteDebugStatus *out)
                 status.has_leg = 1;
                 status.leg.action = point == 1u ? next->action :
                     (next->action == CMD_ACT_BACK ? CMD_ACT_BACK : CMD_ACT_FWD);
-                status.leg.station = (uint8_t)(next->cmd == CMD_ROUTE && next->count == 2u &&
-                    next->x[0] == next->x[1] && next->y[0] == next->y[1]);
+                status.leg.station = route_segment_station(next);
                 status.leg.from_x = next->x[point - 1u];
                 status.leg.from_y = next->y[point - 1u];
                 status.leg.to_x = next->x[point];
@@ -1130,12 +1267,57 @@ void cmd_last(ZbeeCmd *c, uint8_t *cnt)
     taskEXIT_CRITICAL();
 }
 
+uint8_t straight_tune_get(StraightTuneRequest *request)
+{
+    /* ISR不会覆盖尚未读取的信箱，完整复制后再释放。 */
+    if (!straight_tune_pending) return 0;
+    __DMB();
+    *request = straight_tune_mail;
+    __DMB();
+    straight_tune_pending = 0;
+    return 1;
+}
+
+static void route_tx_frame(uint8_t cmd, const uint8_t *payload, uint8_t length)
+{
+    uint8_t sum = cmd;
+    uint8_t i;
+
+    if (s_uart7_tx_mutex == 0) return;
+    if (xSemaphoreTake(s_uart7_tx_mutex, pdMS_TO_TICKS(50)) != pdTRUE) return;
+
+    UART7_SendByte(FRAME_HEAD1);
+    UART7_SendByte(FRAME_HEAD2);
+    UART7_SendByte(cmd);
+    for (i = 0; i < length; i++)
+    {
+        UART7_SendByte(payload[i]);
+        sum += payload[i];
+    }
+    UART7_SendByte(sum);
+    UART7_SendByte(FRAME_TAIL1);
+    UART7_SendByte(FRAME_TAIL2);
+    xSemaphoreGive(s_uart7_tx_mutex);
+}
+
+void straight_tune_ack(uint8_t tag, uint8_t status, const float *values)
+{
+    uint8_t payload[STRAIGHT_TUNE_WRITE_LEN];
+    uint8_t length = 2u;
+    payload[0] = status;
+    payload[1] = tag;
+    if (status == STRAIGHT_TUNE_OK)
+    {
+        memcpy(&payload[2], values, 4u * STRAIGHT_TUNE_COUNT);
+        length = sizeof payload;
+    }
+    route_tx_frame(CMD_STRAIGHT_TUNE_ACK, payload, length);
+}
+
 void cmd_tx_ack(const ZbeeCmd *c)
 {
     uint8_t pl[9];
     uint8_t plen = 0;
-    uint8_t sum;
-    uint8_t i;
     uint32_t p = c->param;
 
     switch (c->type)
@@ -1183,7 +1365,7 @@ void cmd_tx_ack(const ZbeeCmd *c)
         pl[1] = c->dir;
         plen = 2;
         break;
-    case CMD_ARM_ANGLE:
+    case CMD_ARM_POS:
         pl[0] = (uint8_t)(p & 0xFF);
         pl[1] = (uint8_t)((p >> 8) & 0xFF);
         plen = 2;
@@ -1222,6 +1404,13 @@ void cmd_tx_ack(const ZbeeCmd *c)
         pl[0] = (uint8_t)(p & 0xFF); /*13=启动调试路线, 载荷为批次*/
         plen = 1;
         break;
+    case CMD_STATION_ROLE:
+        pl[0] = (uint8_t)(p & 0xFF);          /*25=身份映射回读, 载荷m1..m4*/
+        pl[1] = (uint8_t)((p >> 8) & 0xFF);
+        pl[2] = (uint8_t)((p >> 16) & 0xFF);
+        pl[3] = (uint8_t)((p >> 24) & 0xFF);
+        plen = 4;
+        break;
     case CMD_GRAB_SEQ:
     case CMD_PLACE_SEQ:
     case CMD_RAW_RUN:
@@ -1242,18 +1431,5 @@ void cmd_tx_ack(const ZbeeCmd *c)
         return;
     }
 
-    sum = c->type;
-    for (i = 0; i < plen; i++) sum += pl[i];
-
-    if (s_uart7_tx_mutex == 0) return;
-    if (xSemaphoreTake(s_uart7_tx_mutex, pdMS_TO_TICKS(50)) != pdTRUE) return;  /*回传长帧在发*/
-
-    UART7_SendByte(FRAME_HEAD1);
-    UART7_SendByte(FRAME_HEAD2);
-    UART7_SendByte(c->type);
-    for (i = 0; i < plen; i++) UART7_SendByte(pl[i]);
-    UART7_SendByte(sum);
-    UART7_SendByte(FRAME_TAIL1);
-    UART7_SendByte(FRAME_TAIL2);
-    xSemaphoreGive(s_uart7_tx_mutex);
+    route_tx_frame(c->type, pl, plen);
 }

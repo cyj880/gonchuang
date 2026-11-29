@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>物流小车 串口帧生成器 V6 · RM电机调试</title>
+<title>物流小车 串口帧生成器 V6 · 夹爪轴步进调试</title>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; font-family: "Microsoft YaHei", sans-serif; }
   body { background: #1a1d24; color: #e0e4ea; padding: 16px; max-width: 900px; margin: 0 auto; }
@@ -43,6 +43,26 @@
   .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
   .dirsel { display: flex; gap: 6px; }
   .dirsel .mode-btn { padding: 8px 12px; }
+
+  .line-tune { margin: 12px 0 16px; padding: 12px; background: #1d212b;
+               border: 1px solid #3a4155; border-radius: 8px; }
+  .line-tune .hint { margin: 6px 0; color: #9fb0c3; }
+  .line-tune details { border-top: 1px solid #3a4155; margin-top: 10px; padding-top: 8px; }
+  .line-tune summary { cursor: pointer; color: #cdd5e0; font-size: 14px; }
+  .line-tune-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(185px, 1fr)); gap: 10px; margin-top: 10px; }
+  .line-tune-grid label { display: block; margin-bottom: 4px; }
+  .line-tune-grid input { width: 126px; }
+  .line-tune button:disabled { opacity: .48; cursor: default; }
+  @media (max-width: 620px) {
+    body { padding: 10px; }
+    h1 { font-size: 18px; }
+    .card { padding: 12px; }
+    .btn { padding: 10px 16px; font-size: 14px; }
+    label { min-width: 112px; font-size: 12px; }
+    input, select { width: 150px; max-width: 60vw; font-size: 16px; }
+    .hexout { font-size: 15px; letter-spacing: 1px; padding: 10px; }
+    .line-tune-grid input { width: 110px; max-width: 60vw; }
+  }
 </style>
 </head>
 <body>
@@ -61,6 +81,12 @@
     <select id="serBaud" style="width:120px">
       <option>9600</option><option>57600</option><option selected>115200</option>
       <option>230400</option><option>460800</option><option>921600</option>
+    </select>
+    <label style="min-width:auto">连接方式</label>
+    <select id="serMode" style="width:auto">
+      <option value="auto" selected>自动</option>
+      <option value="usb">WebUSB(手机)</option>
+      <option value="serial">Web Serial(电脑)</option>
     </select>
     <span class="conv" id="serStatus">未连接</span>
   </div>
@@ -83,7 +109,7 @@
     <button class="mini" id="serClear">清空接收</button>
   </div>
   <pre id="serLog" style="font-family:Consolas,monospace;font-size:12px;line-height:1.7;background:#10131a;border:1px solid #2d3342;border-radius:8px;padding:10px;height:170px;overflow-y:auto;color:#9fa8b2;white-space:pre-wrap;word-break:break-all">— 未连接 —</pre>
-  <div class="hint">串口需 Chrome/Edge 打开本页；配合逐飞无线套件(笔记本插USB端)或USB-TTL直连UART7。接收按 AA 55…0D 0A 整帧解析显示，非帧字节按杂散显示；连接后上方生成的任何帧都可用"发送此帧"直发。</div>
+  <div class="hint">电脑：Chrome/Edge 打开本页，连接方式保持"自动"(Web Serial)。安卓手机(如小米15)：先用 Chrome 打开本页(必须是 HTTPS 或 localhost 地址，本地文件不行)，连接方式选"WebUSB"，插上 Type-C 转 TTL 后点"连接串口"，在弹出的设备列表里选 USB-SERIAL；小米自带浏览器一般没有这个能力。芯片支持 CH340/CH341/CH9102、CP210x、FTDI FT232、CDC-ACM(如 Arduino Leonardo)，PL2303 暂不支持。手机需先在设置里打开 OTG。配合逐飞无线套件(笔记本插USB端)或USB-TTL直连UART7。接收按 AA 55…0D 0A 整帧解析显示，非帧字节按杂散显示；连接后上方生成的任何帧都可用"发送此帧"直发。</div>
 </div>
 
 <div class="card">
@@ -92,10 +118,12 @@
 </div>
 
 <script>
+const ARM_MAX_PUL = 4300;
 /* ---------------- 模式定义 ---------------- */
 const MODES = [
   { id:'chain',   name:'一键任务链(07)',  cmd:0x07 },
   { id:'line',    name:'直线行驶(08)',     cmd:0x08 },
+  { id:'linetune', name:'直行调参(23)',      cmd:0x23 },
   { id:'fr45',    name:'右前45°(08/01)',   sub:1 },
   { id:'br45',    name:'右后45°(08/05)',   sub:5 },
   { id:'slow',    name:'缓行扫码(05/05)',  sub:5 },
@@ -105,7 +133,7 @@ const MODES = [
   { id:'rdk',     name:'转盘定位调试(14)', cmd:0x14 },
   { id:'ringyaw', name:'校准Yaw(15)', cmd:0x15 },
   { id:'ringalign', name:'圆环位置校准(15)', cmd:0x15 },
-  { id:'armangle', name:'RM电机角度调试(16)', cmd:0x16 },
+  { id:'armpos', name:'张大头夹爪轴位置(28)', cmd:0x28 },
   { id:'liftpos',  name:'丝杆位置调试(17)',  cmd:0x17 },
   { id:'stationrun', name:'站点视觉与取放(22)', cmd:0x22 },
   { id:'light', name:'PI6灯光亮度(1F)', cmd:0x1F },
@@ -115,7 +143,7 @@ const MODES = [
   { id:'placeseq', name:'站点取放三个物块(1C)', cmd:0x1C },
   { id:'taskinject', name:'任务码注入(1B)',  cmd:0x1B },
   { id:'stackalign', name:'码垛对位(1D)',    cmd:0x1D },
-  { id:'qrsim',    name:'模拟二维码(UART8)' },
+  { id:'qrsim',    name:'模拟RDK扫码(USART3)' },
   { id:'abort',   name:'中止(06)',         cmd:0x06 },
   { id:'runall',  name:'一键任务数组(0x12)', cmd:0x12 },
   { id:'pulse',   name:'脉冲定距(0x10)',     cmd:0x10 },
@@ -175,6 +203,143 @@ function yawInput() {
   </select></div>
   <div class="row" id="yawRow" style="display:none"><label>目标偏航角(0~360°)</label><input type="number" id="yawTarget" value="0" min="0" max="360" step="1"></div>`;
 }
+/* 23请求 / 24回执，字段顺序与 STRAIGHT_TUNE_FIELDS 一致。 */
+const LINE_FIELDS = [
+  ["巡航倍率", "倍", 1.15, 0.25, 2.0, 0.01],
+  ["起步限速", "RPM", 15, 1, 60, 1],
+  ["起步爬升时间", "ms", 900, 100, 5000, 1],
+  ["开始减速的剩余距离", "脉冲", 280000, 1000, 3000000, 1],
+  ["进入末段的剩余距离", "脉冲", 12000, 500, 300000, 1],
+  ["接近速度上限", "RPM", 44, 2, 100, 1],
+  ["末段速度上限", "RPM", 16, 1, 40, 1],
+  ["到位允许误差（±）", "脉冲", 5000, 100, 50000, 1],
+  ["到位后继续减速时长（0 立即停）", "ms", 150, 0, 500, 1],
+  ["同向减速斜率", "RPM/s", 270, 20, 3000, 1],
+  ["位置 Kp", "", 0.00075, 0, 0.01, 0.000001],
+  ["位置 Ki（每轮累加）", "", 0.00045, 0, 0.005, 0.000001],
+  ["位置 Kd", "", 0, 0, 0.002, 0.000001],
+  ["位置积分限幅", "计数", 30000, 0, 500000, 1],
+  ["航向 Kp", "", 3, 0, 20, 0.01],
+  ["航向 Ki", "", 0.8, 0, 10, 0.01],
+  ["航向 Kd", "", 0.15, 0, 2, 0.01],
+  ["航向积分贡献上限", "RPM", 3, 0, 20, 0.1],
+  ["航向修正上限", "RPM", 25, 0, 100, 0.1],
+  ["低速纠偏比例", "", 0.35, 0, 1, 0.01],
+  ["低速纠偏限幅下限", "RPM", 2, 0, 10, 0.1],
+  ["纠偏启用角差", "°", 0.4, 0.05, 10, 0.01],
+  ["纠偏退出角差", "°", 0.2, 0, 8, 0.01],
+  ["航向角速度滤波时间", "s", 0.04, 0.005, 0.5, 0.001],
+  ["航向输出斜率", "RPM/s", 120, 5, 600, 1],
+  ["平移方向补偿角度上限", "°", 15, 0, 30, 0.1]
+];
+const LINE_GROUPS = [[0, 10, '速度和停车'], [10, 14, '位置环 PID'], [14, 26, '航向纠偏']];
+let lineTuneValues = LINE_FIELDS.map(field => field[2]);
+let lineTuneLoaded = false, lineTunePending = null, lineTuneTag = 0;
+let lineTuneMessage = '显示固件参考值。连接串口后读取车端参数。';
+
+function lineTunePanel() {
+  const groups = LINE_GROUPS.map(([start, end, name]) => {
+    const fields = LINE_FIELDS.slice(start, end).map(([label, unit, , min, max, step], index) => {
+      const i = start + index;
+      return `<div><label for="ltParam${i}">${label}</label>
+        <div><input type="number" id="ltParam${i}" value="${lineTuneValues[i]}" min="${min}" max="${max}" step="${step}">
+        <span class="conv">${unit}</span></div></div>`;
+    }).join('');
+    return `<details ${start === 0 ? 'open' : ''}><summary>${name}</summary><div class="line-tune-grid">${fields}</div></details>`;
+  }).join('');
+  return `<div class="line-tune">
+    <div class="row">
+      <button class="mode-btn" id="ltRead" onclick="lineTuneRequest(0)">读取车端</button>
+      <button class="mode-btn" id="ltWrite" onclick="lineTuneRequest(1)">应用参数</button>
+      <button class="mode-btn" id="ltReset" onclick="lineTuneRequest(2)">恢复固件默认</button>
+    </div>
+    <div class="conv" id="ltStatus" role="status"></div>
+    <div class="hint">请在车端空闲时调参。参数本次上电有效，重启恢复固件值。</div>
+    <div class="conv" id="ltCruise"></div>
+    ${groups}
+  </div>`;
+}
+function lineTuneUpdateControls() {
+  if (!el('ltRead')) return;
+  const connected = serialPort && serialReading;
+  el('ltRead').disabled = !connected || !!lineTunePending;
+  el('ltWrite').disabled = !connected || !lineTuneLoaded || !!lineTunePending;
+  el('ltReset').disabled = !connected || !!lineTunePending;
+  LINE_FIELDS.forEach((_, i) => { el('ltParam' + i).disabled = !!lineTunePending; });
+  el('ltStatus').textContent = lineTuneMessage;
+  const scale = Number(el('ltParam0').value);
+  el('ltCruise').textContent = scale >= LINE_FIELDS[0][3] && scale <= LINE_FIELDS[0][4]
+    ? `直行巡航上限 ${(283.5 * scale).toFixed(1)} RPM` : '';
+}
+function lineTuneInputs() {
+  const values = LINE_FIELDS.map(([label, , , min, max, step], i) => {
+    const text = el('ltParam' + i).value.trim();
+    const n = Number(text);
+    if (!text || !Number.isFinite(n) || n < min || n > max || (step === 1 && !Number.isInteger(n)))
+      throw new Error(`${label}须在 ${min}～${max} 范围内${step === 1 ? '并使用整数' : ''}`);
+    return n;
+  });
+  if (!(values[7] < values[4] && values[4] < values[3]))
+    throw new Error('到位误差须小于进入末段的距离，且末段距离须小于开始减速的距离。');
+  if (values[6] > values[5] || Math.max(values[1], values[5]) > 283.5 * values[0])
+    throw new Error('末段速度须不高于接近速度，起步和接近速度须不高于巡航上限。');
+  if (values[22] > values[21] || values[20] > values[18])
+    throw new Error('纠偏退出角差须不高于启用角差，低速纠偏下限须不高于航向修正上限。');
+  return values;
+}
+function lineTuneFinish(message) {
+  if (lineTunePending) clearTimeout(lineTunePending.timer);
+  lineTunePending = null;
+  lineTuneMessage = message;
+  lineTuneUpdateControls();
+}
+async function lineTuneRequest(op) {
+  if (!serialPort || !serialReading || lineTunePending || (op === 1 && !lineTuneLoaded)) return;
+  const tag = ++lineTuneTag & 255;
+  const payload = [op, tag];
+  if (op === 1) {
+    try {
+      const values = lineTuneInputs();
+      const data = new DataView(new ArrayBuffer(4 * LINE_FIELDS.length));
+      values.forEach((value, i) => data.setFloat32(4 * i, value, true));
+      payload.push(...new Uint8Array(data.buffer));
+    } catch (error) {
+      lineTuneFinish(error.message);
+      return;
+    }
+  }
+  const label = ['读取直行参数', '应用直行参数', '恢复直行默认值'][op];
+  lineTunePending = { op, tag, timer: setTimeout(() => {
+    lineTuneLoaded = false;
+    lineTuneFinish('未收到车端确认。请检查串口和固件版本，再读取车端参数。');
+  }, 2000) };
+  lineTuneMessage = label + '，等待车端确认…';
+  lineTuneUpdateControls();
+  if (!await serialSendBytes(buildFrame(0x23, payload), label) && lineTunePending?.tag === tag)
+    lineTuneFinish('发送失败。请检查串口连接。');
+}
+function lineTuneReceive(frame) {
+  const status = frame[3], tag = frame[4];
+  if (!lineTunePending || lineTunePending.tag !== tag) return;
+  if (status !== 0) {
+    lineTuneFinish(status === 1 ? '车端正在运行，待停车后重试。' : '车端拒绝了参数，请检查取值。');
+    return;
+  }
+  const op = lineTunePending.op;
+  const view = new DataView(Uint8Array.from(frame.slice(5, -3)).buffer);
+  lineTuneValues = LINE_FIELDS.map((_, i) => Number(view.getFloat32(4 * i, true).toPrecision(7)));
+  lineTuneLoaded = true;
+  LINE_FIELDS.forEach((_, i) => {
+    const input = el('ltParam' + i);
+    if (input) input.value = lineTuneValues[i];
+  });
+  lineTuneFinish(['已读取车端当前参数。', '车端已确认应用参数。', '车端已恢复固件默认值。'][op]);
+}
+function lineTuneDisconnected() {
+  lineTuneLoaded = false;
+  lineTuneFinish('请连接串口并读取车端参数。');
+}
+
 function render() {
   const m = MODES.find(x => x.id === cur);
   el('modes').innerHTML = MODES.map(x =>
@@ -191,8 +356,9 @@ function render() {
       posInput('diag_end', '45°段末位置', 1500000) +
       posInput('line_tgt', '直线段目标', 650000) +
       `<div class="hint">一条帧跑完整链: 45°斜走到段末 → 直线行驶 → 距目标15cm转缓行+扫码 → 扫到码停车(等上位机下一动作帧)</div>`;
-  } else if (cur === 'line') {
-    h = posInput('p1', '直线位置', 650000) +
+  } else if (cur === 'line' || cur === 'linetune') {
+    const tuning = cur === 'linetune';
+    h = (tuning ? lineTunePanel() : '') + posInput('p1', tuning ? '直行试跑脉冲' : '直线位置', tuning ? 125000 : 650000) +
         `<div class="row"><label>位置模式</label><select id="posMode">
           <option value="abs">绝对目标值</option><option value="rel">在当前位置上累加</option>
         </select></div>` + yawInput() +
@@ -231,22 +397,22 @@ function render() {
          <div class="hint">一帧启动，只旋转摆正至Yaw±0.5°，不平移。需新鲜完整三环及有效Yaw。正负表示电机输出关系；若Yaw绝对值变大，发06停车，换方向重新生成。连续5个新结果合格后停车，完成后自动停车、保持编码器持续读取、退出识别返回相机，并鸣叫500ms。无需先发启动/测试/确认帧。</div>`;
   } else if (cur === 'ringalign') {
     h = `<div class="hint">一帧启动，只调位置：缺1/2时按固定编号找环；只有1或1+2后退，只有3或2+3前进，身份不明停车。三环齐全后同时调整平均X到320±3、平均Y到240±3像素，不旋转、也不要求Yaw合格；X合格而Y超差（或反之）时只修正未合格轴，两轴同时进入容差且连续5个新结果合格才完成。完成后自动停车、保持编码器持续读取、退出识别返回相机，并鸣叫500ms。移动速度整体下调：找环3RPM、居中约2～20RPM（进入约6px内线性降速爬行）；编码器持续读取，300ms断流停车，60s超时，06退出并恢复相机。</div>`;
-    h += `<div class="hint">路线站点放料：真实路线视觉XY/Yaw全部对位完成且任务码有效后，所选陀螺仪当前朝向一次性重标为粗加工270°/暂存0°，不额外转向、不影响编码器读取；独立1C不改Yaw。两轮粗加工及两轮暂存均先下发RM190°、同步带7100、180°舵机25°，不等待机构到位即启动视觉，机构动作与对位并行。两轮粗加工区及第一轮暂存使用三环模式1，第二轮暂存自动发送码垛模式5，按单中心点XY及视觉Yaw对位后，按扫码物料顺序取A/B/C槽(30°/150°/270°，不等待舵机)。首块取料前下发槽位；后续沿用提前转好的槽位，回到1540后不再下发270°舵机角度。第一块取料同步带1540、RM18°、丝杆21500同时启动；第二、第三块跳过重复取料定位，沿用返回阶段已确认的丝杆21500、同步带1540、RM18°，直接进入夹紧；180°舵机按main.c配置角度夹紧(400ms)；再单独将丝杆抬到15000，确认到位后，同时启动同步带和RM到目标环位置；两者全部到位后，丝杆单独下放，并同一拍发送270°舵机到下一待取物料保存的原槽位，不等待、不驻留；第三块保持当前槽位。丝杆确认到位后先稳定等待800ms再开始松爪。目标同步带/RM/丝杆：环1=5390/306°/56750，环2=7200/182°/56750，环3=8960/313°/56750（第二轮暂存三环丝杆均改为32000，按第二批顺序叠到同色第一批所在环）。到位后先稳定等待800ms，180°舵机直接到main.c配置的完全松开角度(当前30°)并等待400ms，取消前20°缓张开，前两块30°松开400ms后先丝杆单独回21500到位，再同时同步带1540与RM18°并全部确认到位，直接夹紧下一块87.5°并等400ms，不重复下发取料三轴或270°舵机。粗加工第三块松开驻留后先丝杆25000到位，再按扫码顺序取回原槽位；三块取回后保持里程计读取并继续已上传路线。两轮暂存第三块收起后停车，不取回、不续路。两轮粗加工、两轮暂存及独立1C调试共用：丝杆目标0～10000脉冲（含10000）最多等1秒，超过10000最多等2秒、同步带最多等2.5秒、RM最多等4秒；提前到位则提前放行，否则各轴超时后直接结束等待。并行组需等所有参与轴分别确认或达到各自超时；不进行位置回读。RM到位仍按±1°且低速判断；通信失联、目标下发失败及06中止仍停车。超时放行不代表机械实际到位，也不主动停止该轴；计时使用RTOS tick，不调用裸机Delay。任务码校验方面，任务码无效/颜色重复/环号不是1~3的排列则no next。独立15帧仅视觉校准，不放料；06中止。</div>`;
-  } else if (cur === 'armangle') {
-    h = `<div class="row"><label for="armDeg">目标角度(0~650°)</label><input type="number" id="armDeg" value="120" min="0" max="650" step="1"></div>
-         <div class="hint">RM M2006/P36夹爪电机绝对目标角度，以上电首次有效反馈位置为0°，不是累加角度。CAN1、C610 ID1。仅车端空闲或已完成时接受；发送后底盘保持停车，电机到位保持。重复设定直接改目标。发送06立即停止电机电流。角度为整数0~650，不允许负角度（机械上负方向会堵转）。</div>`;
+    h += `<div class="hint">圆环校准调试仅做视觉对位。路线作业时，夹爪轴目标按站点与环号选择；当前临时目标参见「张大头夹爪轴位置(28)」和串口协议。</div>`;
+  } else if (cur === 'armpos') {
+    h = `<div class="row"><label for="armPul">绝对位置（脉冲）</label><input type="number" id="armPul" value="100" min="0" max="${ARM_MAX_PUL}" step="1"></div>
+         <div class="hint">CAN2 张大头地址7，范围0～${ARM_MAX_PUL}脉冲。坐标以驱动器零点为准，STM32上电不自动移动夹爪轴。初次先确认零点，再从100脉冲试方向。空闲时直接下发，由驱动器到位自停；指令回显只表示车端已下发，06可停止。</div>`;
   } else if (cur === 'liftpos') {
     h = `<div class="row"><label for="liftPul">目标绝对脉冲(0~63775)</label><input type="number" id="liftPul" value="16384" min="0" max="63775" step="1"></div>
          <div class="hint">丝杆张大头电机(CAN2地址6)位置模式，数值=离开回零位(最高点)的向下行程：0=回到最高点，63775=最低点，65536脉冲=电机轴1圈。新丝杆目标已按原值除以4，输入直接使用新脉冲，固件不再缩放。实车已核对：正数值向下延伸，越小越靠近最高点。速度固定3000RPM，到位自动保持。重复发送直接替换目标；发送06立即停车。要求车端空闲且无路线/停顿/圆环流程，发送时底盘保持停车。</div>`;
   } else if (cur === 'stationrun') {
-    h = `<div class="row"><label for="stationSelect">独立站点</label><select id="stationSelect"><option value="1">第一轮粗加工</option><option value="2">第二轮粗加工</option><option value="3">第一轮暂存</option><option value="4">第二轮暂存码垛</option></select></div><div class="hint">先注入任务码并摆好车和A/B/C物料。当前朝向记为粗加工270°/暂存0°，同时准备RM190°、同步带7100、夹爪25°；立即开启视觉校准，完成后自动取放。粗加工放三块再取回，暂存只放三块，均停车结束，不消费路线。<a href="粗加工与暂存区调试.html">打开独立调试网页</a>；06中止。</div>`;
+    h = `<div class="row"><label for="stationSelect">独立站点</label><select id="stationSelect"><option value="1">第一轮粗加工</option><option value="2">第二轮粗加工</option><option value="3">第一轮暂存</option><option value="4">第二轮暂存码垛</option></select></div><div class="hint">先注入任务码并摆好车和A/B/C物料。当前朝向记为粗加工270°/暂存0°，同时准备夹爪轴1257脉冲、同步带7100、夹爪25°；立即开启视觉校准，完成后自动取放。粗加工放三块再取回，暂存只放三块，均停车结束，不消费路线。<a href="粗加工与暂存区调试.html">打开独立调试网页</a>；06中止。</div>`;
   } else if (cur === 'light') {
     h = `<div class="row"><label for="lightPct">灯光亮度(0~100%)</label><input type="number" id="lightPct" value="60" min="0" max="100" step="1"></div>
          <div class="hint">PI6接灯光驱动器PWM控制端并共地，3.3V逻辑、高电平有效、1kHz。0%关闭、100%全亮；上电默认60%占空比，不保存亮度。生成后点击串口助手的“发送当前面板帧”；车端应用后原样回应答。运行中也可调光，不改变底盘/机构状态；06中止保留灯光亮度。</div>`;
   } else if (cur === 'servo') {
     h = `<div class="row"><label for="srv180">180°舵机角度(0~180°)</label><input type="number" id="srv180" value="108" min="0" max="180" step="1"></div>
          <div class="row"><label for="srv270">270°舵机角度(0~270°)</label><input type="number" id="srv270" value="30" min="0" max="270" step="1"></div>
-         <div class="hint">一次帧同时设置两个舵机：180°舵机=PA1(TIM5_CH2)，270°舵机=PA0(TIM5_CH1)。角度为绝对值，直接跳变不走缓动；180°舵机上电默认80°保持（路线到原料区、同步带到位后自动转到25°张开（不等待）；三区夹取夹紧87.5°），270°舵机上电默认60°保持，路线到原料区时自动转到30°（本次机械位置统一加30°）。要求车端空闲且无路线/停顿/圆环流程，发送时底盘保持停车。发送06不改变舵机角度（PWM保持当前值）。</div>`;
+         <div class="hint">一次帧同时设置两个舵机：180°舵机=PA1(TIM5_CH2)，270°舵机=PA0(TIM5_CH1)。角度为绝对值，直接跳变不走缓动；180°舵机上电默认80°保持（路线到原料区、同步带到位后自动转到25°张开（不等待）；三区夹取夹紧93°），270°舵机上电默认60°保持，路线到原料区时自动转到30°（本次机械位置统一加30°）。要求车端空闲且无路线/停顿/圆环流程，发送时底盘保持停车。发送06不改变舵机角度（PWM保持当前值）。</div>`;
   } else if (cur === 'belt') {
     h = `<div class="row"><label for="beltPul">目标坐标(0~10000)</label><input type="number" id="beltPul" value="1540" min="0" max="10000" step="1"></div>
          <div class="hint">同步带CAN2地址5，绝对坐标：上电位0、抓取位1540、中心7050；仅中心标定改为7050，其余坐标不偏移。上电不自动回零。坐标增大为CW，减小为CCW；7050→1540返回5510脉冲(约93.9°)。21120脉冲=一圈。发送绝对目标，电机自行决定运动方向；方向映射由固件BELT_POS_POSITIVE_DIR统一控制命令和回读。电机端2200RPM、加速度210。要求空闲且无路线/停顿/圆环流程；06立即停车。</div>`;
@@ -256,25 +422,23 @@ function render() {
            <option value="1">01 固定第1块(270°舵机150°)</option>
            <option value="2">02 固定第2块(270°舵机270°)</option>
            <option value="3">03 固定第3块(270°舵机30°)</option></select></div>
-         <div class="hint">1A统一夹取调试：带有效任务码时只发送一次本块颜色，接收新版0x11 LEN=3（STATE/COLOR/REGION）。首个颜色匹配READY按区域取料：1中下同步带7150/RM180°/丝杆22000，2左上同步带6450/RM610°/丝杆22000，3右上同步带7850/RM610°/丝杆22000；首组并行最多1秒。随后共用87.5°夹紧400ms→仅右上RM450°（到位或最多1秒，中下/左上跳过）→丝杆14200等300ms→1540/RM18°最多800ms→25°张开100ms→前两块7100/2000/435°返回并换槽（最多2秒），发送下一物料颜色并等新报告。第三块1540/12500/18°收起，下发满2秒后再转A槽30°（不等舵机反馈），随后停车。00连续剩余块，01～03固定块序；无有效任务码仍为原纯机构动作。重复报告不重复抓取，首报告30秒超时，06随时中止；旧LEN=2不兼容。</div>`;
+         <div class="hint">有效任务码时，1A发送物料颜色并等RDK匹配的三区报告。地址7取料目标：中下1191、左上4035、右上4035脉冲；右上夹紧后先回3572；搬运和末块收臂66，前两块返回2812。无有效任务码时使用纯机构流程。上述目标为本轮临时映射，先用28逐点调试。</div>`;
   } else if (cur === 'placeseq') {
     h = `<div class="row"><label for="placeSource">放料任务</label><select id="placeSource">
            <option value="1">第一轮粗加工（任务码第1/2组）</option>
            <option value="2">第二轮粗加工（任务码第3/4组）</option>
            <option value="3">第一轮暂存（任务码第1/2组）</option>
-           <option value="4">第二轮暂存（按同色第一批环号，丝杆32750）</option></select></div>
+           <option value="4">第二轮暂存（同色优先，其余分配剩余环，丝杆32000）</option></select></div>
          <div class="hint">先用“任务码注入(1B)”生成并发送任务码，收到原样回显后，再选择本模式生成并发送放料帧。也可使用已扫码的任务码。车体应已对位、A/B/C槽按本批扫码顺序装好物料；发送后直接执行本站动作，不启动视觉、不等待RDK触发；粗加工1C/01、1C/02放完再取回三块后停车，暂存1C/03、1C/04只放料后停车。真实路线第二轮暂存会先自动发送模式5并完成码垛对位；网页单独测试可先发1D对位，再发1C/04放料。</div>
-         <div class="hint">270°舵机30°/150°/270°对应A/B/C槽：第一块取料前下发其槽位；第二、第三块沿用上一块丝杆单独下放时已转好的槽位，回到1540后不重复下发、不等待；第一块取料同步带1540、RM18°、丝杆21500同时启动；第二、第三块跳过重复取料定位，沿用返回阶段已确认的丝杆21500、同步带1540、RM18°，直接进入夹紧；夹爪按main.c配置角度夹紧400ms；再单独将丝杆抬到15000，确认到位后继续。丝杆15000到位时舵机保持当前槽位。按扫码对应环号同时移动同步带和RM，两者全部确认到位后，再单独下放丝杆并确认到位；前两块在同一拍发送270°舵机到下一待取物料保存的原槽位(第一块下放时B槽150°、第二块下放时C槽270°)，不等待、不驻留。第三块无下一待放物料，保持当前槽位。目标：环1=5390/306°/56750，环2=7200/182°/56750，环3=8960/313°/56750（第二轮暂存三环丝杆均改为32000，按第二批顺序叠到同色第一批所在环）；到位后先稳定等待800ms，夹爪直接到main.c配置的完全松开角度(当前30°)并等待400ms，取消前20°缓张开。前两块30°松开400ms后先丝杆单独回21500到位，再同时同步带1540与RM18°并全部确认到位，直接夹紧下一块87.5°并等400ms，不重复下发取料三轴或270°舵机；暂存第三块仍回12500/1540后停车。粗加工第三块松开驻留后先丝杆25000到位，同步带和RM保持，然后进入取回。</div>
-         <div class="hint">粗加工取回等待：对环带700ms/RM800ms；下放56750最多1800ms并同拍转原槽（舵机不等）；夹紧固定300ms；抬14500最多600ms；收回带800ms/RM1200ms；30°张开固定100ms。按保存的扫码物料顺序、目标环及原槽位逐块取回；槽位与环号独立，不能由环号推算槽位。每块先270°舵机转原槽位(30°/150°/270°，不等待)，立即同步带和RM同时到目标环(参数同上)，两轴分别到位或超时后，再丝杆单独到56750（主动到位提前继续，否则最多1800ms）并同拍转本块原槽位，不等待舵机→夹紧87.5°等400ms→丝杆12500到位→同步带1540与RM18°同时到位→丝杆19500到位→直接松开30°等400ms→丝杆12500到位，再转下一物料原槽位。夹爪角度共用main.c配置。第三块入槽并收起后独立调试停车；真实路线退出识别、等待新的有效编码器数据(最多1秒)后继续下一段。</div>
-         <div class="hint">仅空闲且无路线/视觉流程时接受，接受后原样回显1C帧；缺任务码、颜色重复或目标环不是1/2/3排列则不执行、不回显并报no next。运行中重复发送不重启；丝杆目标0～10000脉冲最多等1秒，超过10000最多等2秒、同步带2.5秒、RM4秒到位超时放行，不进行位置回读；并行组等各轴分别结束等待，RM通信失联或目标下发失败仍停止三轴。可随时点击“立即中止(06)”。</div>`;
+         <div class="hint">1C直接执行机构取放，不启动视觉。粗加工放完再按扫码顺序取回原A/B/C槽，暂存只放料。同步带/地址7目标：环1=5390/2024、环2=7200/1204、环3=8945/2090（均为脉冲）。夹爪轴确认到位才继续，最长5秒；06中止。</div>`;
   } else if (cur === 'taskinject') {
     h = `<div class="row"><label for="taskText">任务码(4组3位)</label><input type="text" id="taskText" value="156+123+516+231" maxlength="20" style="flex:1"></div>
          <div class="hint">任务码经UART7注入STM32，等效扫码。格式4组3位数字、每位1～6（红/黄/蓝/绿/黑/浅蓝）：组1/3为两批颜色，组2/4为环号。12位压缩成6字节，成功原样ACK。注入后发送1A：先打开接收，再给RDK单发颜色命令；只接受新版10字节0x11 LEN=3，首个匹配READY按区域1/2/3自动抓取，返回完成后发送下一物料颜色并等新报告；三块完成后收起停车。0x18应答仅诊断，旧9字节LEN=2帧不兼容；无匹配报告30秒超时，06中止清除。无有效任务码的1A仍为纯动作调试。</div>`;
   } else if (cur === 'stackalign') {
-    h = `<div class="hint">启动码垛对位：车给RDK发模式5（AA 55 10 01 05 16 0D 0A），RDK持续回 <b>AA 55 14 07 FLAGS U(2) V(2) YAW(2) CK 0D 0A</b>(单中心点帧)。STM32把中心点闭环到图像(320,240)±3px、工位角±0.5°，优先校准XY，XY合格后修正视觉Yaw；位置偏离时再修XY，直到XY和Yaw同时合格（图像Y→vx、图像X→vy）。FLAGS=0(RDK没看到工位)时停车原地等。独立1D完成后停车蜂鸣，不自动放料；可另发1C第二轮暂存（AA 55 1C 04 20 0D 0A）。真实路线第二轮暂存到站自动发模式5，对位完成后自动按同色环号放三块，丝杆32750。60s超时no next。仅车端空闲且无路线/停顿/圆环/码垛流程时接受。</div>`;
+    h = `<div class="hint">启动码垛对位：车给RDK发模式5（AA 55 10 01 05 16 0D 0A），RDK持续回 <b>AA 55 14 07 FLAGS U(2) V(2) YAW(2) CK 0D 0A</b>(单中心点帧)。STM32把中心点闭环到图像(320,240)±3px、工位角±0.5°，优先校准XY，XY合格后修正视觉Yaw；位置偏离时再修XY，直到XY和Yaw同时合格（图像Y→vx、图像X→vy）。FLAGS=0(RDK没看到工位)时停车原地等。独立1D完成后停车蜂鸣，不自动放料；可另发1C第二轮暂存（AA 55 1C 04 20 0D 0A）。真实路线第二轮暂存到站自动发模式5，对位完成后自动同色优先、不同色分配剩余环放三块，丝杆32000。60s超时no next。仅车端空闲且无路线/停顿/圆环/码垛流程时接受。</div>`;
   } else if (cur === 'qrsim') {
     h = `<div class="row"><label for="qrText">任务码原文</label><input type="text" id="qrText" value="156+123+516+231" maxlength="64" style="flex:1"></div>
-         <div class="hint">模拟MaixCam扫码：把任务码原文按摄像头帧格式 AA 55 LEN 内容 SUM 打包(无帧尾，SUM=(LEN+内容字节)&0xFF)。使用方法：断开MaixCam，USB-TTL接到STM32的UART8 PE0(摄像头TX接线点)，115200-8N1，用串口助手HEX发送本帧即等效扫到该二维码。任务码应为4组3位数字、数字1~6(红1黄2蓝3绿4黑5浅蓝6)，不符合会收到但被标记非法。</div>`;
+         <div class="hint">生成RDK扫码结果帧。先让车进入扫码段，再通过接到PD9的USB-TTL（115200 8N1，共地）发送。连接USB-TTL前断开RDK的TX线。若用原UART7连接调试机构，使用「注入任务码(1B)」。</div>`;
   } else if (cur === 'rdk') {
     h = `<div class="row"><label for="rdkX">车体 X 左右（RDK Y）</label><select id="rdkX" onchange="el('gen').click()">
            <option value="1" selected>1 正向</option><option value="0">0 不工作</option><option value="-1">-1 反向</option>
@@ -287,6 +451,11 @@ function render() {
     h = `<div class="hint">任意阶段发此帧立即停车回空闲</div>`;
   }
   el('params').innerHTML = h;
+  if (cur === 'linetune') {
+    el('posMode').value = 'rel';
+    el('ltParam0').addEventListener('input', lineTuneUpdateControls);
+    lineTuneUpdateControls();
+  }
   invalidateFrame();
   el('err').textContent = '';
   el('hexout').textContent = '— 点击"生成帧" —';
@@ -355,7 +524,6 @@ el('gen').onclick = () => {
   el('err').textContent = '';
   el('copyok').textContent = '';
   let cmd, payload, desc = '';
-  let customBytes = null, customExpl = '';
 
   try {
     if (cur === 'chain') {
@@ -372,12 +540,13 @@ el('gen').onclick = () => {
       if (yawOnly && ![-1,1].includes(sign)) throw 'Yaw方向必须为+1或-1';
       payload = [yawOnly ? 3 : 4, sign & 255];
       desc = yawOnly ? `仅校准Yaw±0.5°，方向${sign}；06退出` : '圆环位置校准：平均X 320±3、平均Y 240±3；06退出';
-    } else if (cur === 'armangle') {
-      cmd = 0x16;
-      const degrees = num('armDeg');
-      if (isNaN(degrees) || degrees < 0 || degrees > 650) throw '目标角度须为 0~650° 的整数';
-      payload = i16le(degrees);
-      desc = `RM M2006绝对角度目标 ${degrees}°；上电零点，不累加`;
+    } else if (cur === 'armpos') {
+      cmd = 0x28;
+      const p = Number(el('armPul').value);
+      if (el('armPul').value.trim()==='' || !Number.isInteger(p) || p < 0 || p > ARM_MAX_PUL)
+        throw '目标须为 0～' + ARM_MAX_PUL + ' 范围内的整数脉冲';
+      payload = i16le(p);
+      desc = `张大头夹爪轴（地址7）绝对目标 ${p} 脉冲`;
     } else if (cur === 'liftpos') {
       cmd = 0x17;
       const p = num('liftPul');
@@ -436,26 +605,13 @@ el('gen').onclick = () => {
       payload = [];
       desc = '启动码垛对位(单中心点闭环)';
     } else if (cur === 'qrsim') {
-      const text = el('qrText').value;
-      if (text === '') throw '任务码内容不能为空';
-      const cbytes = [];
-      for (let i = 0; i < text.length; i++) {
-        const c = text.charCodeAt(i);
-        if (c > 127) throw '内容含非ASCII字符，无法按摄像头帧发送';
-        cbytes.push(c);
-      }
-      if (cbytes.length > 64) throw '内容超过64字节(摄像头帧上限)';
-      let qsum = cbytes.length;
-      cbytes.forEach(b => qsum += b);
-      cmd = null;
-      customBytes = [0xAA, 0x55, cbytes.length, ...cbytes, qsum & 255];
-      const digits = (text.match(/\d/g) || []).join('');
-      const warn = (digits.length === 12 && /^[1-6]+$/.test(digits)) ?
-                   '' : ' ⚠ 非12位有效任务码(数字须1~6)，STM32会标记为非法';
-      desc = `模拟扫码${warn}: "${text}"`;
-      customExpl = ` &nbsp; <b>[0]</b>AA &nbsp; <b>[1]</b>55 &nbsp; <b>[2]</b>LEN=${cbytes.length}` +
-        cbytes.map((b, i) => ` &nbsp; <b>[${i + 3}]</b>0x${b.toString(16).padStart(2, '0').toUpperCase()}`).join('') +
-        ` &nbsp; <b>[${3 + cbytes.length}]</b>SUM=0x${(qsum & 255).toString(16).padStart(2, '0').toUpperCase()} (无帧尾)`;
+      const text = el('qrText').value.trim();
+      if (!/^(?:[1-6]{12}|[1-6]{3}(?:\+[1-6]{3}){3})$/.test(text))
+        throw '任务码须为12位数字（每位1～6），或4组3位并用+分隔';
+      const digits = text.replaceAll('+', '');
+      cmd = 0x19;
+      payload = [12, ...Array.from(digits, c => c.charCodeAt(0))];
+      desc = `模拟RDK扫码（USART3）${digits.match(/.{3}/g).join('+')}`;
     } else if (cur === 'rdk') {
       cmd = 0x14;
       const x = num('rdkX'), y = num('rdkY');
@@ -490,9 +646,10 @@ el('gen').onclick = () => {
         payload = [cur==='tl90'?3:4, 0, ...i32le(a), 0, 0];
         desc = `原地${cur==='tl90'?'左':'右'}转 ${a}°（相对）`;
       }
-    } else if (cur === 'line' || cur === 'fr45' || cur === 'br45') {
+    } else if (cur === 'line' || cur === 'linetune' || cur === 'fr45' || cur === 'br45') {
       cmd = 0x08;
       const diagonal = cur === 'fr45' || cur === 'br45';
+      if (cur === 'linetune' && lineTunePending) throw '请等待调参回执再试跑';
       const diagonalName = cur === 'br45' ? '右后45°' : '右前45°';
       const text = el('p1').value.trim();
       const v = Number(text);
@@ -517,12 +674,6 @@ el('gen').onclick = () => {
       desc = `${m.name}${zoneNote} 到 ${v}`;
     }
 
-    if (cmd === null) {  // 模拟二维码: 摄像头帧格式, 无0D 0A帧尾
-      lastBytes = customBytes;
-      el('hexout').textContent = toHex(lastBytes);
-      el('bytes').innerHTML = `<b>${desc}</b><br>` + customExpl;
-      addHist(desc, toHex(lastBytes));
-    } else {
     lastBytes = buildFrame(cmd, payload);
     el('hexout').textContent = toHex(lastBytes);
     // 字节解释
@@ -538,7 +689,6 @@ el('gen').onclick = () => {
     expl += ` &nbsp; <b>[${si+1}][${si+2}]</b>0D 0A 帧尾`;
     el('bytes').innerHTML = `<b>${desc}</b><br>` + expl;
     addHist(desc, toHex(lastBytes));
-    }
   } catch (e) {
     lastBytes = null;
     el('hexout').textContent = '—';
@@ -586,13 +736,19 @@ function hexs(bytes) {
   return bytes.map(b => b.toString(16).padStart(2, '0').toUpperCase()).join(' ');
 }
 async function serialSendBytes(bytes, label) {
-  if (!serialPort) { serLogLine('未连接，无法发送: ' + label, '#ef9a9a'); return; }
+  if (!serialPort || !serialReading) { serLogLine('未连接，无法发送: ' + label, '#ef9a9a'); return false; }
+  let writer;
   try {
-    const w = serialPort.writable.getWriter();
-    await w.write(new Uint8Array(bytes));
-    w.releaseLock();
+    writer = serialPort.writable.getWriter();
+    await writer.write(new Uint8Array(bytes));
     serLogLine('TX ' + bytes.length + 'B: ' + hexs(bytes) + (label ? '  ' + label : ''));
-  } catch (e) { serLogLine('发送失败: ' + e, '#ef9a9a'); }
+    return true;
+  } catch (error) {
+    serLogLine('发送失败: ' + error, '#ef9a9a');
+    return false;
+  } finally {
+    if (writer) writer.releaseLock();
+  }
 }
 async function serialPump() {
   while (serialPort && serialPort.readable && serialReading) {
@@ -603,56 +759,297 @@ async function serialPump() {
         if (value) rxFeed(Array.from(value));
         if (done) break;
       }
-    } catch (e) { if (serialReading) serLogLine('接收错误: ' + e, '#ef9a9a'); }
+    } catch (e) {
+      if (serialReading && serialPort && serialPort.kind === 'usb') {
+        serialReading = false; serialPort = null; await usbClose();
+        lineTuneDisconnected();
+        el('serStatus').textContent = '未连接';
+        serLogLine('USB 连接已断开: ' + usbErrText(e), '#ef9a9a');
+      } else if (serialReading) serLogLine('接收错误: ' + e, '#ef9a9a');
+    }
     finally { try { serialReader.releaseLock(); } catch (e) {} }
     if (!serialReading) break;
   }
   if (!serialReading && serialPort) { try { await serialPort.close(); } catch (e) {} }
 }
 function rxFeed(bytes) {
-  let guard = 0;
-  while (rxBuf.length > 0 && guard++ < 60) {
-    let i = 0;
-    while (i + 1 < rxBuf.length && !(rxBuf[i] === 0xAA && rxBuf[i + 1] === 0x55)) i++;
-    if (i > 0) rxBuf.splice(0, i);                     /* 丢帧头前杂散 */
-    if (rxBuf.length < 4) return;                      /* 等更多字节 */
+  rxBuf.push(...bytes);
+  while (rxBuf.length >= 2) {
+    if (rxBuf[0] !== 0xAA || rxBuf[1] !== 0x55) {
+      rxBuf.shift();
+      continue;
+    }
+    if (rxBuf.length < 4) return;
+    if (rxBuf[2] === 0x24) {
+      const status = rxBuf[3];
+      const length = status === 0 ? 8 + LINE_FIELDS.length * 4 : 8;
+      if (status > 2) { rxBuf.shift(); continue; }
+      if (rxBuf.length < length) return;
+      const frame = rxBuf.slice(0, length);
+      const sum = frame.slice(2, -3).reduce((a, b) => a + b, 0) & 255;
+      if (frame[length - 3] !== sum || frame[length - 2] !== 0x0D || frame[length - 1] !== 0x0A) {
+        rxBuf.shift();
+        continue;
+      }
+      rxBuf.splice(0, length);
+      serLogLine('RX ' + length + 'B: ' + hexs(frame));
+      lineTuneReceive(frame);
+      continue;
+    }
     let end = -1;
-    for (let k = 4; k + 1 < rxBuf.length && k <= 40; k++) {
-      if (rxBuf[k] === 0x0D && rxBuf[k + 1] === 0x0A) { end = k + 1; break; }
+    for (let i = 4; i + 1 < rxBuf.length && i <= 40; i++) {
+      if (rxBuf[i] === 0x0D && rxBuf[i + 1] === 0x0A) { end = i + 1; break; }
     }
     if (end < 0) {
-      if (rxBuf.length > 40) serLogLine('RX 未识别' + rxBuf.length + 'B: ' + hexs(rxBuf));
-      return;                                          /* 帧未收全, 等待 */
+      if (rxBuf.length < 42) return;
+      rxBuf.shift();
+      continue;
     }
-    const f = rxBuf.splice(0, end + 1);
-    serLogLine('RX ' + f.length + 'B: ' + hexs(f));
+    const frame = rxBuf.splice(0, end + 1);
+    serLogLine('RX ' + frame.length + 'B: ' + hexs(frame));
   }
-  if (rxBuf.length) { serLogLine('RX 缓冲溢出丢弃' + rxBuf.length + 'B'); rxBuf = []; }
 }
+/* ---------------- WebUSB 串口 (安卓 Chrome；无 Web Serial 时使用) ---------------- */
+/* 各芯片的控制传输与分频算法参照 Linux 内核驱动 ch341.c / cp210x.c / ftdi_sio.c / cdc-acm.c */
+const USB_DEV = { requestType: 'vendor', recipient: 'device' };
+const USB_IF  = { requestType: 'vendor', recipient: 'interface' };
+const u16 = n => new Uint8Array([n & 255, (n >> 8) & 255]);
+const u32 = n => new Uint8Array([n & 255, (n >> 8) & 255, (n >> 16) & 255, (n >> 24) & 255]);
+const hex4 = n => (n >>> 0).toString(16).padStart(4, '0').toUpperCase();
+let usbDev = null, usbName = '';
+
+/* CH340/CH341: baud = 48MHz / (2^(12-3*ps-fact) * div)，寄存器值 (0x100-div)<<8 | fact<<2 | ps */
+function ch341Divisor(speed, limited) {
+  const CLKRATE = 48000000;
+  const clkDiv = (ps, fact) => 1 << (12 - 3 * ps - fact);
+  const minRates = [0, 1, 2, 3].map(ps => CLKRATE / (clkDiv(ps, 1) * 512));
+  speed = Math.min(Math.max(speed, 46), 1500000);
+  let fact = 1, ps;
+  for (ps = 3; ps >= 0; ps--) if (speed > minRates[ps]) break;
+  if (ps < 0) throw { name: 'Unsupported', message: 'CH340 不支持该波特率' };
+  let clk = clkDiv(ps, fact);
+  let div = Math.floor(CLKRATE / (clk * speed));
+  if (div < 9 || div > 255 || (ps < 3 && limited)) { div = Math.floor(div / 2); clk *= 2; fact = 0; }
+  if (div < 2) throw { name: 'Unsupported', message: 'CH340 不支持该波特率' };
+  if (16 * CLKRATE / (clk * div) - 16 * speed >= 16 * speed - 16 * CLKRATE / (clk * (div + 1))) div++;
+  if (fact === 1 && div % 2 === 0) { div /= 2; fact = 0; }
+  return ((0x100 - div) << 8) | (fact << 2) | ps;
+}
+/* FTDI: 分频值，低14位为整数部分，高2位为小数编码 */
+/* CP210x 低于 1M 时按 AN205 表 1 量化到标准速率 [速率, 适用上限] */
+const CP210X_AN205 = [[56, 300], [600, 600], [1200, 1200], [1800, 1800], [2400, 2400], [4000, 4000],
+  [4800, 4803], [7200, 7207], [9600, 9612], [14400, 14428], [16000, 16062], [19200, 19250],
+  [28800, 28912], [38400, 38601], [51200, 51558], [56000, 56280], [57600, 58053], [64000, 64111],
+  [76800, 77608], [115200, 117028], [128000, 129347], [153600, 156868], [230400, 237832],
+  [250000, 254234], [256000, 273066], [460800, 491520], [500000, 567138], [576000, 670254], [921600, Infinity]];
+function ftdiDivisor(baud, hiSpeed) {
+  const frac = [0, 3, 2, 4, 1, 5, 6, 7];
+  const d3 = Math.round((hiSpeed ? 8 * 120000000 : 48000000) / (hiSpeed ? 10 : 2) / baud);
+  let div = (d3 >> 3) | (frac[d3 & 7] << 14);
+  if (div === 1) div = 0; else if (div === 0x4001) div = 1;
+  return hiSpeed ? div | 0x20000 : div;
+}
+function usbBulkEndpoints(intf) {
+  const eps = { in: null, out: null };
+  for (const alt of intf.alternates)
+    for (const ep of alt.endpoints)
+      if (ep.type === 'bulk') eps[ep.direction === 'in' ? 'in' : 'out'] = ep.endpointNumber;
+  return eps;
+}
+/* 识别芯片，返回 { name, setup } */
+function usbIdentify(d, baud) {
+  const v = d.vendorId, p = d.productId, vidpid = hex4(v) + ':' + hex4(p);
+  const ctl = (setup, request, value, index, data) =>
+    d.controlTransferOut({ ...setup, request, value, index }, data);
+  const useInterface = (num, epSrc) => {
+    const eps = usbBulkEndpoints(epSrc);
+    if (eps.in === null || eps.out === null)
+      throw { name: 'Unsupported', message: 'USB 串口设备缺少批量端点' };
+    return { claim: [num], epIn: eps.in, epOut: eps.out };
+  };
+  const intfs = d.configuration ? d.configuration.interfaces : [];
+  const cdcCtl = intfs.find(i => i.alternates[0].interfaceClass === 0x02);
+  const cdcData = intfs.find(i => i.alternates[0].interfaceClass === 0x0a);
+
+  if (v === 0x1a86 && (p === 0x7523 || p === 0x5523 || p === 0x55d4)) {
+    return { name: (p === 0x55d4 ? 'CH9102' : p === 0x5523 ? 'CH341' : 'CH340') + ' (' + vidpid + ')',
+      async setup() {
+        let version = 0x27, limited = false;
+        try {
+          const r = await d.controlTransferIn({ ...USB_DEV, request: 0x5f, value: 0, index: 0 }, 2);
+          version = r.data.getUint8(0);
+        } catch (e) {}
+        try { await d.controlTransferIn({ ...USB_DEV, request: 0x95, value: 0x0005, index: 0 }, 2); }
+        catch (e) { limited = true; }       // 读断点寄存器被拒绝 = 预分频受限型号
+        await ctl(USB_DEV, 0xa1, 0, 0);                          // 串口初始化
+        let val = ch341Divisor(baud, limited);
+        if (version > 0x27) val |= 0x80;                         // 避免 32 字节缓冲
+        await ctl(USB_DEV, 0x9a, 0x1312, val);                   // 分频/预分频
+        if (version >= 0x30) await ctl(USB_DEV, 0x9a, 0x2518, 0xc3);  // LCR: 8N1
+        await ctl(USB_DEV, 0xa4, 0x9f, 0);                       // DTR+RTS
+        await ctl(USB_DEV, 0x9a, 0x2727, 0);                     // 关闭流控
+        return useInterface(0, intfs[0]);
+      } };
+  }
+  if (v === 0x10c8 || (v === 0x10c4 && (p & 0xfff0) === 0xea60)) {
+    return { name: 'CP210x (' + vidpid + ')',
+      async setup() {
+        await ctl(USB_IF, 0x00, 0x0001, 0);                      // UART 使能
+        const rate = baud >= 1000000 ? baud : CP210X_AN205.find(r => baud <= r[1])[0];
+        try {
+          await ctl(USB_IF, 0x1e, 0, 0, u32(rate));             // SET_BAUDRATE
+        } catch (e) {                                           // 老型号不支持时退回 BAUDDIV
+          const div = Math.round(0x38417100 / baud);
+          if (div > 0xffff) throw e;
+          await ctl(USB_IF, 0x01, 0, 0, new Uint8Array([0x30, 0x00, ...u16(div)]));
+        }
+        await ctl(USB_IF, 0x03, 0, 0, u16(0x0800));              // 8N1
+        await ctl(USB_IF, 0x13, 0, 0, new Uint8Array([...u32(0x01), ...u32(0x40), 0, 0, 0, 0, 0, 0, 0, 0]));  // DTR/RTS 常有效，无流控
+        await ctl(USB_IF, 0x09, 0, 0); await ctl(USB_IF, 0x0a, 0, 0);
+        await ctl(USB_IF, 0x07, 0, 0, u16(0x0303));               // DTR+RTS
+        return useInterface(0, intfs[0]);
+      } };
+  }
+  if (v === 0x0403) {
+    return { name: 'FTDI FT232 (' + vidpid + ')',
+      async setup() {
+        const hi = p === 0x6011 || p === 0x6014 || (p === 0x6010 && d.deviceVersion >= 0x0600);
+        const div = ftdiDivisor(baud, hi);
+        await ctl(USB_DEV, 0x00, 0, 0);                          // 复位
+        await ctl(USB_DEV, 0x03, div & 0xffff, (div >> 16) & 0xff);   // 波特率
+        await ctl(USB_DEV, 0x04, 8, 0);                           // 8N1
+        await ctl(USB_DEV, 0x02, 0, 0);                           // 关闭流控
+        await ctl(USB_DEV, 0x06, 0, 0); await ctl(USB_DEV, 0x07, 0, 0);   // 关闭事件字符/错误字符
+        await ctl(USB_DEV, 0x09, 1, 0);                          // 延迟定时器 1ms
+        await ctl(USB_DEV, 0x01, 0x0303, 0);                     // DTR+RTS
+        return useInterface(0, intfs[0]);
+      } };
+  }
+  if (cdcCtl) {
+    return { name: 'CDC-ACM (' + vidpid + ')',
+      async setup() {
+        const ctlNum = cdcCtl.interfaceNumber;
+        const data = cdcData ? usbBulkEndpoints(cdcData) : usbBulkEndpoints(cdcCtl);
+        await d.controlTransferOut({ requestType: 'class', recipient: 'interface', request: 0x20, value: 0, index: ctlNum },
+          new Uint8Array([...u32(baud), 0, 0, 8]));               // SET_LINE_CODING 8N1
+        await d.controlTransferOut({ requestType: 'class', recipient: 'interface', request: 0x22, value: 0x0003, index: ctlNum });
+        if (data.in === null || data.out === null)
+          throw { name: 'Unsupported', message: 'USB 串口设备缺少批量端点' };
+        return { claim: [ctlNum, ...(cdcData ? [cdcData.interfaceNumber] : [])], epIn: data.in, epOut: data.out };
+      } };
+  }
+  if (v === 0x067b) return { name: '', unsupported: '暂不支持 PL2303 芯片，请换 CH340 或 CP2102 的线' };
+  return { name: '', unsupported: '无法识别的 USB 串口芯片，请换 CH340 / CP2102 / FT232 的线' };
+}
+async function usbClose() {
+  const d = usbDev; usbDev = null; usbName = '';
+  if (d) { try { await d.close(); } catch (e) {} }
+}
+/* 包装成与 Web Serial 端口相同的 readable/writable 接口 */
+function usbWrapPort(port) {
+  let cancelled = false;
+  return {
+    kind: 'usb',
+    readable: { getReader() {
+      cancelled = false;
+      return {
+        read: async () => {
+          for (;;) {
+            if (cancelled) return { value: undefined, done: true };
+            let r;
+            try { r = await port.read(); }
+            catch (e) { if (cancelled) return { value: undefined, done: true }; throw e; }
+            if (r.data && r.data.byteLength) return { value: r.data, done: false };
+          }
+        },
+        cancel: async () => { cancelled = true; },
+        releaseLock() {}
+      };
+    } },
+    writable: { getWriter() {
+      return { write: data => port.write(new Uint8Array(data)), releaseLock() {} };
+    } },
+    close: async () => { cancelled = true; await usbClose(); }
+  };
+}
+async function usbOpen(baud) {
+  if (!navigator.usb || typeof navigator.usb.requestDevice !== 'function')
+    throw { name: 'NoUsb', message: '当前浏览器不支持 WebUSB。手机请安装 Chrome，并通过 HTTPS(或 localhost) 地址打开本页' };
+  const device = await navigator.usb.requestDevice({ filters: [] });
+  const chip = usbIdentify(device, baud);
+  const vidpid = hex4(device.vendorId) + ':' + hex4(device.productId);
+  if (chip.unsupported) throw { name: 'Unsupported', message: chip.unsupported + ' (' + vidpid + ')' };
+  try {
+    await device.open();
+    if (device.configuration === null) await device.selectConfiguration(1);
+    const s = await chip.setup();
+    for (const n of s.claim) await device.claimInterface(n);
+    usbDev = device; usbName = chip.name;
+    return usbWrapPort({ read: () => device.transferIn(s.epIn, 1024), write: bytes => device.transferOut(s.epOut, bytes) });
+  } catch (e) {
+    try { await device.close(); } catch (e2) {}
+    throw e;
+  }
+}
+function usbErrText(e) {
+  const s = String(e && e.message || e);
+  if (/claim interface/i.test(s)) return '系统已占用该串口芯片，网页无法接管。请关闭正在使用它的 App，或换 CP2102 芯片的线';
+  if (e && e.name === 'SecurityError') return '没有权限访问 USB 设备';
+  if (e && e.name === 'NoUsb') return e.message;
+  return s;
+}
+if (navigator.usb) navigator.usb.addEventListener('disconnect', async e => {
+  if (e.device !== usbDev) return;
+  const port = serialPort;
+  usbDev = null; serialPort = null; serialReading = false;
+  try { if (serialReader) await serialReader.cancel(); } catch (err) {}
+  try { if (port) await port.close(); } catch (err) {}
+  lineTuneDisconnected();
+  el('serStatus').textContent = '未连接';
+  serLogLine('USB 设备已拔出', '#ef9a9a');
+});
 el('serConn').onclick = async () => {
+  let usbTry = false;
   try {
     if (serialPort && serialReading) { el('serStatus').textContent = '已连接(勿重复连接)'; return; }
-    if (!('serial' in navigator)) {
-      el('serStatus').textContent = '浏览器不支持Web Serial';
-      serLogLine('需要 Chrome/Edge 打开本页才能使用串口', '#ef9a9a');
-      return;
+    const baud = Number(el('serBaud').value);
+    let mode = el('serMode').value;
+    if (mode === 'auto')   // 手机优先 WebUSB；电脑有 Web Serial 就用它
+      mode = /Android|Mobile/i.test(navigator.userAgent) ? 'usb' : (('serial' in navigator) ? 'serial' : 'usb');
+    if (mode === 'usb') {
+      usbTry = true;
+      serialPort = await usbOpen(baud);
+    } else {
+      if (!('serial' in navigator)) {
+        el('serStatus').textContent = '浏览器不支持Web Serial';
+        serLogLine('本浏览器没有 Web Serial。安卓手机请改用 Chrome 并把连接方式选为 WebUSB', '#ef9a9a');
+        return;
+      }
+      serialPort = await navigator.serial.requestPort();
+      await serialPort.open({ baudRate: baud });
     }
-    serialPort = await navigator.serial.requestPort();
-    await serialPort.open({ baudRate: Number(el('serBaud').value) });
     serialReading = true;
-    el('serStatus').textContent = '已连接 @' + el('serBaud').value;
-    serLogLine('串口已连接 @' + el('serBaud').value);
+    rxBuf = [];
+    lineTuneDisconnected();
+    el('serStatus').textContent = '已连接 @' + baud + (usbName ? ' · ' + usbName : '');
+    serLogLine('串口已连接 @' + baud + (usbName ? ' (WebUSB ' + usbName + ')' : ''));
     serialPump();
   } catch (e) {
+    serialReading = false;
+    await usbClose();
+    serialPort = null;
     el('serStatus').textContent = '未连接';
-    if (e.name !== 'NotFoundError') serLogLine('连接失败: ' + e, '#ef9a9a');
+    if (e && e.name === 'NotFoundError') return;
+    serLogLine('连接失败: ' + (usbTry ? usbErrText(e) : (e.message || e)), '#ef9a9a');
   }
 };
 el('serDisc').onclick = async () => {
   serialReading = false;
   try { if (serialReader) await serialReader.cancel(); } catch (e) {}
   try { if (serialPort) await serialPort.close(); } catch (e) {}
+  await usbClose();
   serialPort = null;
+  lineTuneDisconnected();
   el('serStatus').textContent = '未连接';
   serLogLine('串口已断开');
 };
@@ -669,6 +1066,7 @@ el('serTxHex').onclick = async () => {
 el('serAbort').onclick = async () => { await serialSendBytes(buildFrame(0x06, []), '中止(06)'); };
 el('serClear').onclick = () => { rxBuf = []; el('serLog').textContent = ''; };
 el('txGen').onclick = async () => {
+  if (cur === 'linetune' && lineTunePending) { el('copyok').textContent = '请等待调参回执'; return; }
   if (!lastBytes) { el('copyok').textContent = '请先生成帧'; return; }
   await serialSendBytes(lastBytes, '面板帧');
 };
@@ -688,5 +1086,7 @@ function copyAt(i) {
 
 render();
 </script>
+<p class="note">第二轮暂存：第二轮暂存先为全部同色物料保留第一批对应环；无同色底座的物料按第二批扫码顺序分配到尚未被第二批占用的环，环号从小到大。每环仍放一件第二批物料，统一沿用码垛高度32000，槽位/物料顺序不变。不同色不再因缺底座映射而停车；非法颜色、重复颜色及无效/重复底座环号仍报错。例634+312+452+123对应第二轮暂存环2→1→3；实际执行以车端任务码为准。</p>
+<p class="note">地址7收臂临时值：原料区66、粗加工99、暂存119脉冲。</p>
 </body>
 </html>
