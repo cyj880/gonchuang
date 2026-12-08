@@ -7,6 +7,7 @@
 #include "lift_zdt.h"
 #include "belt_zdt.h"
 #include "Light.h"
+#include "route_default_data.h"
 #include <string.h>
 
 /* ================= 帧接收状态机（串口中断里逐字节喂入） =================
@@ -109,6 +110,9 @@ static volatile uint16_t light_request;
    上电默认=默认布局; 0x25帧应用后更新, 06中止/重新上传不清除(属场地配置)。 */
 static uint8_t stationRoleTable[5] = {0u, 1u, 2u, 3u, 4u};
 static volatile uint32_t role_request;
+/* 内置默认路线作废标志(2026-12-05, 见route_default_fallback)：上位机发来路线或站点布局改变后置1，
+   重新上电清零。作废后PI7一键启动不再使用默认路线，只能运行上位机新传来的路线。 */
+static volatile uint8_t default_route_void;
 uint8_t route_station_role(uint8_t pos)
 {
     return (pos >= 1u && pos <= 4u) ? stationRoleTable[pos] : 0u;
@@ -579,6 +583,7 @@ void route_rx_byte(uint8_t ch)
             }
             else if (rx_cmd == CMD_ROUTE || rx_cmd == CMD_ROUTE45)
             {
+                default_route_void = 1;                       /*旧协议路线帧同样使内置默认路线作废*/
                 g_route[rx_batch - 1].ready = 1;                 /*帧尾校验通过, 正式提交*/
                 if (!debug_route_busy[rx_batch - 1] && !upload[rx_batch - 1].session &&
                     pending_action_valid && pending_action_batch == rx_batch &&
@@ -615,6 +620,7 @@ void route_rx_byte(uint8_t ch)
             }
             else if (rx_cmd == CMD_ACTION)
             {
+                default_route_void = 1;                       /*旧协议动作帧同样使内置默认路线作废*/
                 g_act_code = rx_act;                             /*路线上传只记录动作，不提交运动命令*/
                 g_act_new = 1;
                 if (!debug_route_busy[rx_batch - 1] && !upload[rx_batch - 1].session)
@@ -832,6 +838,7 @@ static void route_upload_poll(void)
         else
         {
             upload[index].session = session;
+            default_route_void = 1; /*上位机开始上传新路线，内置默认路线作废*/
             upload[index].total = p[7];
             upload[index].expected_crc = expected;
             upload[index].verified = 0;
@@ -917,6 +924,72 @@ static void route_upload_poll(void)
     upload_pending = 0;
 }
 
+/* ---- 内置默认路线(2026-12-05) ----
+   上电后未收到上位机路线时，PI7一键启动按内置默认路线连续跑两批(数据见route_default_data.h，
+   与上位机默认场景逐段一致)。装载后的缓存状态等同旧协议上传完成；随后上位机的20上传或
+   旧01/03/04帧照常覆盖。作废条件见default_route_void。 */
+/* 把内置表解析进第index批缓存；字节流按route_cache_crc自检，数据表被改坏时拒绝装载。 */
+static uint8_t route_default_install(uint8_t index)
+{
+    const uint8_t *p = index ? route_default_b2 : route_default_b1;
+    const uint8_t *end = p + (index ? sizeof(route_default_b2) : sizeof(route_default_b1));
+    uint16_t crc = 0xFFFFu;
+    uint8_t seq = 0;
+
+    while (p < end)
+    {
+        DebugRouteSegment *s;
+        uint8_t action = *p++, cmd = *p++, count = *p++, j;
+        if (count < 2u || count > ROUTE_MAX_PT || seq >= ROUTE_DEBUG_SEG_MAX ||
+            p + 4u * count > end) return 0;
+        s = &debug_segments[index][seq];
+        s->action = action;
+        s->cmd = cmd;
+        s->count = count;
+        crc = route_crc_byte(crc, action);
+        crc = route_crc_byte(crc, cmd);
+        crc = route_crc_byte(crc, count);
+        for (j = 0; j < count; j++)
+        {
+            uint16_t x = (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+            uint16_t y = (uint16_t)p[2] | ((uint16_t)p[3] << 8);
+            p += 4;
+            s->x[j] = x;
+            s->y[j] = y;
+            crc = route_crc_byte(crc, (uint8_t)x);
+            crc = route_crc_byte(crc, (uint8_t)(x >> 8));
+            crc = route_crc_byte(crc, (uint8_t)y);
+            crc = route_crc_byte(crc, (uint8_t)(y >> 8));
+        }
+        seq++;
+    }
+    if (crc != (index ? ROUTE_DEFAULT_DIGEST_B2 : ROUTE_DEFAULT_DIGEST_B1)) return 0;
+    debug_segment_count[index] = seq;
+    debug_upload_error[index] = 0;
+    route_upload_action[index] = 1;
+    route_upload_segment[index] = 1;
+    route_upload_active[index] = 0;
+    /* 会话号清零：按旧协议路线对待，take不做会话核验，旧01/03/04帧仍可覆盖。 */
+    upload[index].session = 0;
+    upload[index].verified = 0;
+    upload[index].custom = 0;
+    upload[index].heading = 0;
+    return 1;
+}
+
+/* 仅PI7一键启动(MotorTask)在take之前调用。默认路线未作废且两批都空闲时装入两批缓存，
+   返回1=已装入；返回0=保持缓存原样，由route_debug_take按上位机路线判定。 */
+uint8_t route_default_fallback(void)
+{
+    uint8_t ok;
+    taskENTER_CRITICAL();
+    ok = (uint8_t)(!default_route_void && !upload_pending && !role_request &&
+                   !debug_route_busy[0] && !debug_route_busy[1] &&
+                   route_default_install(0) && route_default_install(1));
+    taskEXIT_CRITICAL();
+    return ok;
+}
+
 /* ---- 帧中途超时复位 + 回传FIFO排空（任务上下文周期调用, LCD_Task 10ms） ----
    route_rx_poll   : 帧中途 >200ms 无新字节 -> 丢弃半帧回空闲(防字节丢失卡死状态机)
    route_echo_flush: 把回传FIFO里校验通过的整帧逐字节经 UART7 原样发回网页(逐帧原样回传) */
@@ -956,6 +1029,7 @@ void route_rx_poll(void)
             stationRoleTable[3] != m3 || stationRoleTable[4] != m4)
         {
             /* 已上传路线的作业航向按旧布局生成，变更后必须重传。 */
+            default_route_void = 1; /*内置默认路线按默认布局规划，布局改变后作废*/
             route_upload_action[0] = route_upload_action[1] = 0;
             route_upload_segment[0] = route_upload_segment[1] = 0;
             /* 使还在上传的旧布局会话一并失效。 */

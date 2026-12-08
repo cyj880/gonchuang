@@ -410,9 +410,9 @@ function render() {
     h = `<div class="row"><label for="lightPct">灯光亮度(0~100%)</label><input type="number" id="lightPct" value="60" min="0" max="100" step="1"></div>
          <div class="hint">PI6接灯光驱动器PWM控制端并共地，3.3V逻辑、高电平有效、1kHz。0%关闭、100%全亮；上电默认60%占空比，不保存亮度。生成后点击串口助手的“发送当前面板帧”；车端应用后原样回应答。运行中也可调光，不改变底盘/机构状态；06中止保留灯光亮度。</div>`;
   } else if (cur === 'servo') {
-    h = `<div class="row"><label for="srv180">180°舵机角度(0~180°)</label><input type="number" id="srv180" value="108" min="0" max="180" step="1"></div>
-         <div class="row"><label for="srv270">270°舵机角度(0~270°)</label><input type="number" id="srv270" value="30" min="0" max="270" step="1"></div>
-         <div class="hint">一次帧同时设置两个舵机：180°舵机=PA1(TIM5_CH2)，270°舵机=PA0(TIM5_CH1)。角度为绝对值，直接跳变不走缓动；180°舵机上电默认80°保持（路线到原料区、同步带到位后自动转到25°张开（不等待）；三区夹取夹紧93°），270°舵机上电默认60°保持，路线到原料区时自动转到30°（本次机械位置统一加30°）。要求车端空闲且无路线/停顿/圆环流程，发送时底盘保持停车。发送06不改变舵机角度（PWM保持当前值）。</div>`;
+    h = `<div class="row"><label for="srv180">180°舵机输出角度(0~180°)</label><input type="number" id="srv180" value="82" min="0" max="180" step="1"></div>
+         <div class="row"><label for="srv270">270°舵机输出角度(0~270°)</label><input type="number" id="srv270" value="30" min="0" max="270" step="1"></div>
+         <div class="hint">新版固件按填写值同时设置两个舵机，不叠加补偿。180°舵机在 PD12（TIM4_CH1），上电 82°；原料区视觉抓取可填 30°（进站张开）、98°（夹紧）或 45°（入槽松开）；粗加工/暂存取放为 98° 夹紧、35° 松开。270°舵机在 PA0（TIM5_CH1），上电 60°，A/B/C 槽为 30°/150°/270°。仅车端空闲时执行，06 保持当前舵机角度。</div>`;
   } else if (cur === 'belt') {
     h = `<div class="row"><label for="beltPul">目标坐标(0~10000)</label><input type="number" id="beltPul" value="1540" min="0" max="10000" step="1"></div>
          <div class="hint">同步带CAN2地址5，绝对坐标：上电位0、抓取位1540、中心7050；仅中心标定改为7050，其余坐标不偏移。上电不自动回零。坐标增大为CW，减小为CCW；7050→1540返回5510脉冲(约93.9°)。21120脉冲=一圈。发送绝对目标，电机自行决定运动方向；方向映射由固件BELT_POS_POSITIVE_DIR统一控制命令和回读。电机端2200RPM、加速度210。要求空闲且无路线/停顿/圆环流程；06立即停车。</div>`;
@@ -567,9 +567,10 @@ el('gen').onclick = () => {
       desc = `PI6灯光 ${percent}%，1kHz PWM；0关闭、100全亮`;
     } else if (cur === 'servo') {
       cmd = 0x18;
-      const a1 = num('srv180'), a2 = num('srv270');
-      if (isNaN(a1) || a1 < 0 || a1 > 180) throw '180°舵机角度须为 0~180 的整数';
-      if (isNaN(a2) || a2 < 0 || a2 > 270) throw '270°舵机角度须为 0~270 的整数';
+      const s1 = el('srv180').value.trim(), s2 = el('srv270').value.trim();
+      const a1 = Number(s1), a2 = Number(s2);
+      if (!s1 || !Number.isInteger(a1) || a1 < 0 || a1 > 180) throw '180°舵机角度须为 0~180 的整数';
+      if (!s2 || !Number.isInteger(a2) || a2 < 0 || a2 > 270) throw '270°舵机角度须为 0~270 的整数';
       payload = [...i16le(a1), ...i16le(a2)];
       desc = `舵机角度: 180°舵机 ${a1}°, 270°舵机 ${a2}°`;
     } else if (cur === 'belt') {

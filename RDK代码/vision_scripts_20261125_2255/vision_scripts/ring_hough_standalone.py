@@ -3,6 +3,26 @@
 """
 ring_hough_standalone.py —— 独立圆环识别（经典梯度霍夫，无 ROS2）
 
+快速导读（2026-12-06 补）：
+① 这个文件是干什么的：圆环检测的“内核”。主程序从这里 import 四样东西：
+   RingDetector（霍夫找圆 + 覆盖率验证 + 同心分组）、GroupTracker（跟踪器）、
+   select_three（从环组里挑出三个工位），以及从 camera_base 转手的
+   Camera、Undistorter。圆环模式和码垛模式用的都是这一套。
+   它自己也能单独运行：打开相机，在一个能按键实时调霍夫参数的窗口里调试；
+   或者喂一张图片离线出结果。注意：单独运行时只用霍夫，没有接圆环组精修
+   （ring_refine.py）；要看精修后的效果，用主程序的圆环模式。
+② 在主程序里的位置：RingModeWorker（圆环）和 StackedDetector（码垛）每帧
+   依次调 RingDetector.detect() → GroupTracker.update() → select_three()。
+③ 数据怎么流：一帧灰度图 → 霍夫找出一堆圆 → 覆盖率验证去掉假圆 →
+   同心分组成“环组” → 跟踪器确认 → 选出三工位。
+④ 要调参看哪里：霍夫参数的含义写在 RingDetector.__init__（主程序里这些
+   参数写在 main 的 det_args）；跟踪器参数在 GroupTracker.__init__；三工位
+   筛选在 select_three。单独运行时的命令行参数见 parse_args()。
+⑤ 相关文件：camera_base.py（相机、去畸变）、ring_refine.py（圆心精修）、
+   line_yaw.py（基准线定 yaw）、logistics_vision_main.py、stacked_detector.py。
+
+以下是原有的详细说明：
+
 用途：
     独立脚本（无 ROS），依赖 opencv-python + numpy + 同目录 camera_base.py。
     用 cv2.HoughCircles 的经典梯度法（HOUGH_GRADIENT）识别场地圆环组
@@ -85,7 +105,12 @@ EXPECTED_SPACING_PX = 152.1
 # ---------------------------------------------------------------------------
 def circle_coverage(canny, cx, cy, r, sectors=12, samples=30):
     """圆周覆盖率：12 扇区 × 每扇区 30 点采样，命中边缘的扇区占比。
-    对应 ring_geometry.circle_groups 的轻量版（0.2ms 量级）。"""
+    对应 ring_geometry.circle_groups 的轻量版（0.2ms 量级）。
+
+    用途：验证霍夫找出的圆是不是真的有一圈边缘。做法是沿圆周均匀取 360
+    个点，分成 12 个扇区，看每个扇区里有没有点正好落在 Canny 边缘图上。
+    返回有边缘的扇区占多少（0~1）：真圆接近 1，凭空冒出来的假圆很低。
+    cx、cy、r 用的是 canny 这张图自己的坐标。"""
     total = sectors * samples
     angs = np.arange(total, dtype=np.float64) * (2.0 * math.pi / total)
     h, w = canny.shape[:2]
@@ -97,8 +122,14 @@ def circle_coverage(canny, cx, cy, r, sectors=12, samples=30):
 
 def group_circles(circles, merge_dist=20.0):
     """同心聚类：圆心距 ≤ merge_dist 的圆并为一组（并查集思想的贪心实现）。
-    输出 [{'cx','cy','r_inner','r_outer','members'}]，纯内存操作，开销可忽略。"""
+    输出 [{'cx','cy','r_inner','r_outer','members'}]，纯内存操作，开销可忽略。
+
+    用途：一组圆环是很多个同心圆，霍夫可能找出其中的一个或几个，圆心都
+    挤在同一个小范围内。这里把圆心相距不超过 merge_dist（像素）的圆归成
+    一个“环组”：组的圆心取各成员圆心的中位数，r_inner / r_outer 是组里
+    最小 / 最大的半径，members 是成员 (x, y, r) 列表。"""
     groups = []           # 每项: {'cx','cy','members':[ (x,y,r), ... ]}
+    # 从半径最大的圆开始放：大圆先占住位置，后面的小圆往它身上并
     for x, y, r in sorted(circles, key=lambda c: -c[2]):
         placed = False
         for g in groups:
@@ -125,6 +156,9 @@ def select_three(groups, image_width=640,
     """三工位三元组筛选（cyqm ring_station_detector._select_triple 移植
     + 可选绝对间距门）。
 
+    用大白话说：确认的环组可能不止三个（有假组），这里每三个一组地去试，
+    哪一组最像“场地上的三个工位”就选哪一组。像不像看四道门（过了才有
+    资格）和一个打分（分越低越好）：
     门（全部通过才入选）：
     - 跨度下限：span >= image_width × min_span_ratio——挤在角落、间距碰巧
       合格的假三元组一票否决；
@@ -140,7 +174,7 @@ def select_three(groups, image_width=640,
       把环尺寸与工位间距绑定的物理一致性检查。
     返回 (按 x 排序三元组 | None, (first, second, col, 基线角deg) | None,
     其余组)。"""
-    best = None
+    best = None      # 目前最好的一组：(得分, 按x排好的三个环组, (左间距, 右间距, 共线度, 连线角度))
     for triple in combinations(groups, 3):
         pts = list(triple)
         # 最远点对作为端点（cyqm 原逻辑：三点斜排时最远对未必是 x 两端）
@@ -154,12 +188,16 @@ def select_three(groups, image_width=640,
         p1, pm, p2 = pts[ia], pts[ib], pts[ic]
         lx, ly = p2['cx'] - p1['cx'], p2['cy'] - p1['cy']
         ox, oy = pm['cx'] - p1['cx'], pm['cy'] - p1['cy']
+        # fraction：中间那个点在两端连线上的位置，0.5 是正中间。限制在
+        # 0.2~0.8 之间，太靠边的说明不是“中间工位”
         fraction = (ox * lx + oy * ly) / (span * span)
         if not 0.2 < fraction < 0.8:
             continue
+        # col：共线度 = 中间点到两端连线的垂直距离 ÷ 跨度。越小三点越在一条线上
         col = abs(lx * oy - ly * ox) / (span * span)
         if col > max_collinearity:
             continue
+        # 按从左到右排好，算相邻两个工位的间距
         ordered = sorted(pts, key=lambda g: g['cx'])
         first = math.hypot(ordered[1]['cx'] - ordered[0]['cx'],
                            ordered[1]['cy'] - ordered[0]['cy'])
@@ -169,6 +207,8 @@ def select_three(groups, image_width=640,
         if spacing_gate and abs(avg - expected_spacing) > \
                 expected_spacing * tolerance:
             continue
+        # 环径惩罚：每个环的直径（2×最外环半径）和它旁边的工位间距之比应该在
+        # 0.25~1.10 之间。对不上说明环的大小和间距不配（比如把别的小圆当成了工位）
         diameter_penalty = 0.0
         for item, spacing in zip(ordered, (first, avg, second)):
             ratio = (2.0 * item['r_outer']) / spacing if spacing > 0 else 99.0
@@ -176,7 +216,9 @@ def select_three(groups, image_width=640,
                 diameter_penalty += 0.25 - ratio
             elif ratio > 1.10:
                 diameter_penalty += ratio - 1.10
+        # support：三个环组里一共多少个成员圆，越多越可信，所以打分里减一点
         support = sum(len(g.get('members', [])) or 1 for g in ordered)
+        # 总分（越低越好）：共线度 + 两个间距相差多少 + 环径惩罚 − 成员数奖励
         score = (8.0 * col + 0.35 * abs(math.log(first / second)) +
                  2.0 * diameter_penalty - 0.015 * support)
         if best is None or score < best[0]:
@@ -201,6 +243,25 @@ def baseline_yaw(sites):
 class GroupTracker:
     """时域稳定层（ROS RingTracker 语义移植，防间歇假组）。
 
+    用大白话说：霍夫每一帧找出的环组都不太一样——这帧多一个假圆、下帧少
+    一个。跟踪器给每个环组建一条“轨迹”，逐帧维护它：
+      - 这一帧的环组离哪条旧轨迹最近（assoc_dist 以内），就归到那条轨迹上；
+      - 每条轨迹把几帧的圆心平滑一下，输出更稳的圆心；
+      - 一条新轨迹要累计命中 confirm_hits 帧才算“确认”，偶尔冒出来的假圆
+        攒不够数；
+      - 连续好几帧没对上，就清零或删掉。
+    只有“已确认”的轨迹才交给后面当工位用。
+
+    要调参看哪里：
+      confirm_hits  启动时出结果慢 → 调小；静止时也偶尔冒出假工位 → 调大
+      assoc_dist    必须小于工位间距（152 像素），否则相邻工位会并成一条轨迹
+      alpha、beta   小车运动时圆心明显滞后 → 调大（跟得快，但更抖）；
+                    静止时抖 → 调小
+      jump_reset    小车突然大范围移动，圆心“慢慢滑过去” → 调小（更快吸附）
+    开了圆环组精修之后，输出的圆心是精修算出来的，这里的平滑只影响给精修
+    的初值，所以平滑参数不像以前那么关键。
+
+    以下是原有的逐条说明：
     - 最近邻关联（assoc_dist 内贪心配对）+ 圆心平滑（--smooth-mode 选择）：
         ema：smoothed = w*new + (1-w)*smoothed（w=--smooth，1=不平滑）；
         median：最近 --median-window 帧原始位置的分量中位数（压尖峰最强，
@@ -222,6 +283,18 @@ class GroupTracker:
                  jump_reset=20.0, smooth_mode='alphabeta',
                  median_window=7, alpha=0.3, beta=0.15,
                  kalman_q=0.15, kalman_r=4.8):
+        """各参数的含义：
+        assoc_dist=60.0   帧间关联距离（像素）：新环组离旧轨迹这么近才算同一个
+        confirm_hits=8    累计命中这么多帧才确认
+        miss_tol=3        连丢超过这么多帧，命中计数清零
+        remove_misses=8   连丢超过这么多帧，删除轨迹
+        display_hold=2    已确认的轨迹丢这么多帧以内仍然照常输出
+        smooth_w=0.5      ema 平滑的新值权重（0~1，越大越跟手）
+        jump_reset=20.0   圆心一帧跳了超过这么多像素，直接吸附到新位置
+        smooth_mode       'ema' / 'median' / 'alphabeta' / 'kalman'
+        median_window=7   median 方式取最近几帧
+        alpha=0.3, beta=0.15   alphabeta 的位置增益、速度增益
+        kalman_q=0.15, kalman_r=4.8  kalman 的过程噪声、测量噪声（像素²）"""
         self.assoc_dist = assoc_dist
         self.confirm_hits = confirm_hits
         self.miss_tol = miss_tol
@@ -247,12 +320,14 @@ class GroupTracker:
                            [0.5, 0, 1.0, 0], [0, 0.5, 0, 1.0]], dtype=float)
 
     def _kalman_predict(self, x, P):
+        """kalman 模式用：按匀速模型预测下一帧的位置 x 和不确定度 P。"""
         Q = self.kalman_q * self._KF_QBLOCK
         x = self._KF_F @ x
         P = self._KF_F @ P @ self._KF_F.T + Q
         return x, P
 
     def _kalman_update(self, x, P, z):
+        """kalman 模式用：用这一帧测到的位置 z 修正预测。"""
         H = self._KF_H
         y = np.array(z, dtype=float) - H @ x
         S = H @ P @ H.T + self.kalman_r * np.eye(2)
@@ -272,6 +347,7 @@ class GroupTracker:
             t['_kx'] = np.array([gx, gy, 0.0, 0.0])
             t['_kP'] = np.eye(4) * 10.0
             return
+        # median：取最近几帧坐标的中位数，抗单个坏点最强，但动起来滞后大
         if self.smooth_mode == 'median':
             hist = t.get('_hist') or [(gx, gy)]
             hist.append((gx, gy))
@@ -279,6 +355,8 @@ class GroupTracker:
             arr = np.asarray(t['_hist'], dtype=float)
             t['cx'] = float(np.median(arr[:, 0]))
             t['cy'] = float(np.median(arr[:, 1]))
+        # alphabeta（默认）：假设圆心在做匀速运动，用位置增益 alpha、速度增益
+        # beta 修正预测。静止时抖得小，动起来也跟得上
         elif self.smooth_mode == 'alphabeta':
             fx = t.get('_fx')
             if fx is None:
@@ -291,6 +369,7 @@ class GroupTracker:
                 fv = fv + self.beta * resid
             t['_fx'], t['_fv'] = fx, fv
             t['cx'], t['cy'] = float(fx[0]), float(fx[1])
+        # kalman：完整的卡尔曼滤波，丢帧时按速度外推
         elif self.smooth_mode == 'kalman':
             kx = t.get('_kx')
             if kx is None:
@@ -307,6 +386,10 @@ class GroupTracker:
             t['cy'] = w * gy + (1 - w) * t['cy']
 
     def update(self, groups):
+        """喂进这一帧的环组列表（group_circles 的输出），返回
+        (已确认的轨迹列表, 还没确认的候选列表)，都按 x 从左到右排好。
+        一条轨迹是一个字典：cx、cy 平滑后的圆心；r_inner、r_outer 平滑后的
+        半径；hits 累计命中数；missed 连丢数。"""
         # 1) 贪心最近邻关联
         pairs = []
         for ti, t in enumerate(self.tracks):
@@ -370,7 +453,9 @@ class GroupTracker:
         return confirmed, candidates
 
     def smooth_yaw(self, angle):
-        """yaw 的 EMA；跳变 >15° 或清空（PARTIAL/NONE）时直接置值/复位。"""
+        """yaw 的 EMA；跳变 >15° 或清空（PARTIAL/NONE）时直接置值/复位。
+
+        angle 是这一帧测到的角度（度），没测到传 None。返回平滑后的角度。"""
         if angle is None:
             self.smoothed_yaw = None
             return None
@@ -382,15 +467,40 @@ class GroupTracker:
 
 
 class RingDetector:
-    """封装霍夫参数与搜索区域（全图 / ROI / 缩放）状态。"""
+    """封装霍夫参数与搜索区域（全图 / ROI / 缩放）状态。
+
+    这是圆环检测的第一步：用霍夫变换在图里找圆。霍夫找圆的思路是——先用
+    Canny 找出所有边缘点，每个边缘点“投票”给它可能在的各种圆（圆心位置 ×
+    半径），得票多的就是圆。所以有两个最重要的门槛：边缘算不算边缘
+    （param1），和得多少票才算圆（param2）。"""
 
     def __init__(self, args):
+        """args 是一组霍夫参数（主程序里是 main 的 det_args，单独运行时是
+        parse_args 的结果）。各参数的含义和调整方向：
+        scale     缩放比例。1.0 = 原分辨率；0.5 = 先把图缩一半再霍夫（快约
+                  4 倍，但细环线容易丢，只适合粗定位）
+        roi       True = 确认过环组后，只在上一帧环组附近的矩形里找（省时间），
+                  每隔 roi_full_scan_interval 帧全图复查一次。主程序固定 False
+        roi_full_scan_interval  ROI 模式下每隔多少帧全图扫一次
+        min_dist  霍夫的 minDist（像素）：两个圆的圆心至少离这么远才算两个圆。
+                  60 的效果是同一组同心环里只留下得票最高的那一个圆
+        min_r, max_r   要找的圆的半径范围（像素）。相机高度变了要跟着改
+        dp        霍夫内部累加器的分辨率，1 = 和原图一样大。越小越精细也越慢
+        param1    Canny 的高阈值（低阈值自动取它的一半）。环线很淡、检不到时调小
+        param2    票数阈值：圆周上至少这么多边缘点投票才认。调小出更多圆
+                  （假圆也多），调大更严（可能漏检）
+        no_verify True = 不做覆盖率验证
+        coverage  覆盖率门槛（0~1）：12 个扇区里有边缘的要占这么多才保留
+        merge_dist  同心分组的合并距离（像素）：圆心相距不超过它的圆算同一组"""
         self.args = args
         self.last_groups = []         # 上帧确认的环组，用于 ROI 锁定
         self.roi_frame_count = 0
 
     def detect(self, gray, blur):
-        """返回 (原始圆数组 Nx3, 验证后圆数组, 环组列表, 搜索区域说明)。"""
+        """对一帧做检测。gray 是没模糊的灰度图（这里只用来取画面尺寸），
+        blur 是高斯模糊 + CLAHE 之后的图，霍夫的输入。
+        返回六个值：原始霍夫圆（数组，每行 x、y、r）、通过覆盖率验证的圆、
+        同心分好的环组、搜索区域说明、霍夫耗时（毫秒）、验证耗时（毫秒）。"""
         a = self.args
         # ---- 选择搜索区域 ----
         search = blur
@@ -435,6 +545,7 @@ class RingDetector:
                        max(4, int(a.max_r * scale)))
 
         # ---- 梯度霍夫（经典 HOUGH_GRADIENT）----
+        # minDist、minRadius、maxRadius 的单位都是像素（缩放时已经换算过）
         t0 = time.perf_counter()
         raw = cv2.HoughCircles(
             search, cv2.HOUGH_GRADIENT, dp=a.dp, minDist=hough_min_dist,
@@ -452,11 +563,13 @@ class RingDetector:
                 # 还原到全图坐标
                 fx, fy, fr = x / scale + off_x, y / scale + off_y, r / scale
                 raw_circles.append((fx, fy, fr))
+                # 圆周上有足够多扇区落在边缘上，才算一个真的圆
                 if a.no_verify or \
                         circle_coverage(canny, x, y, r) >= a.coverage:
                     verified.append((fx, fy, fr))
         t_verify = (time.perf_counter() - t0) * 1000.0
 
+        # 通过验证的圆再做同心分组
         groups = group_circles(verified, a.merge_dist)
         return np.array(raw_circles, dtype=np.float32).reshape(-1, 3), \
             verified, groups, region, t_hough, t_verify
@@ -467,6 +580,10 @@ class RingDetector:
 # ---------------------------------------------------------------------------
 def annotate(canvas, raw, candidates, sites, status, yaw,
              region, stats, args, undist_src):
+    """独立工具的画图函数（主程序不调用它；主程序的标注画在各模式的
+    worker 里）。在画布上依次画：暗红细圈 = 原始霍夫圆，暗黄圈 = 未确认的
+    候选，绿色粗圈 + ID = 确认的工位，品红线 = 相邻工位间距，顶部四行 =
+    耗时、参数、数量，底部一行 = 状态。"""
     h, w = canvas.shape[:2]
     # 原始霍夫圆：暗红细圈
     for x, y, r in raw:
@@ -538,6 +655,12 @@ def annotate(canvas, raw, candidates, sites, status, yaw,
 # 主循环
 # ---------------------------------------------------------------------------
 def run_camera(args):
+    """单独运行时的主循环（带能实时调参的窗口）。
+
+    按键：q / ESC 退出，p 暂停，s 截图，w / e 把 param2 减 / 加 5，
+    a / d 把 param1 减 / 加 10，b 切换高斯核 3 / 5，v 开关覆盖率验证，
+    c 开关 CLAHE，r 开关 ROI。每 5 秒打印一行 [RING PERF] 性能统计。
+    这是调霍夫参数最方便的地方：对着圆环按 w/e、a/d，看画面上圈的变化。"""
     cam = Camera(args.device, args.width, args.height, args.fps)
     und = Undistorter(args.calib, (cam.real_w, cam.real_h))
     det = RingDetector(args)
@@ -694,6 +817,8 @@ def run_camera(args):
 # 离线单图测试：不出窗口，直接打印结果并保存标注图
 # ---------------------------------------------------------------------------
 def run_image(args):
+    """离线模式（--image 图片路径）：不开相机、不出窗口，打印霍夫找到的圆、
+    环组和三工位判定，并把标注图存成 ring_hough_result.png。"""
     frame = cv2.imread(args.image)
     if frame is None:
         print(f'无法读取图片: {args.image}')
@@ -750,6 +875,9 @@ def run_image(args):
 
 # ---------------------------------------------------------------------------
 def parse_args():
+    """单独运行时的命令行参数。主程序不走这里——主程序的霍夫参数写在它
+    自己 main 的 det_args 里，数值和这里的默认值相同（只有 --blur 不同：
+    这里默认 5，主程序默认 3）。"""
     p = argparse.ArgumentParser(
         description='独立圆环识别（经典梯度霍夫，无 ROS2），'
                     '摄像头与去畸变参数同 logistics_ws 现役链路')
@@ -832,6 +960,7 @@ def parse_args():
 
 
 def main():
+    """单独运行的入口：给了 --image 就走离线模式，否则开相机进窗口。"""
     args = parse_args()
     # SIGTERM/SIGINT 转 SystemExit，保证 run_camera 的 finally 执行
     # cam.close()——被 timeout/kill 强杀时若无释放动作，UVC 相机会停在

@@ -8,8 +8,8 @@
   * @file    Encoder_RS485.h
   * @brief   RS-485 绝对值编码器(欧艾迪 OID-R3806D-17S1S)驱动 —— Modbus-RTU
   ******************************************************************************
-  * 硬件: USART2(PD5=TX / PD6=RX, AF7, 115200-8N1) + RS485收发模块(MAX485)
-  *       模块 DI<-PD5, RO->PD6, DE+RE短接->PA4(方向控制: 高=发送, 低=接收)
+  * 硬件: USART2(PA2=TX / PA3=RX, AF7, 115200-8N1) + RS485收发模块(MAX485)
+  *       模块 DI<-PA2, RO->PA3, DE+RE短接->PI5(方向控制: 高=发送, 低=接收)
   *       模块 A/B -> 编码器 白(485A)/绿(485B), 仅接里程计1(站号1)
   *
   * 协议(欧艾迪手册V3.09, 标准Modbus-RTU):
@@ -48,6 +48,6 @@ uint8_t EncRS485_WriteReg(uint8_t station, uint16_t reg, uint16_t val);
    可无歧义区分的范围约 ±8192 圈, 每局上电/置零后远够用 */
 int32_t EncRS485_ToSigned(uint32_t raw);
 
-void Encoder_RS485_Init(void);        /* USART2 + PA4 方向脚初始化 */
+void Encoder_RS485_Init(void);        /* USART2(PA2/PA3) + PI5 方向脚初始化 */
 
 #endif /* __ENCODER_RS485_H */

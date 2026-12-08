@@ -53,7 +53,7 @@
    扫码成功即删除该任务；开关为0时两者都不会发生。
    2026-11-16 重新开启：扫码区按 debug_qr_scan_dir 方向 5RPM 缓行找码，
    扫到码即停车并上屏任务码；300000 脉冲(约458mm)内未扫到则报 no next。 */
-#define MOTOR_ROUTE_QR_SCAN_ENABLE 1  /*2026-11-17: 扫码缓行找码重新开启*/
+#define MOTOR_ROUTE_QR_SCAN_ENABLE 0  /*2026-12-06: 关闭, 到扫码区直接续走, 任务码用开机默认或手动注入; 2026-11-17曾重新开启*/
 
 /* ==================== 对外接口 ==================== */
 
@@ -92,15 +92,17 @@ void Motor_Enable(bool state);
 void MotorTask(void *pvParameters);
 enum { MOTOR_GRAB_FAULT_NONE, MOTOR_GRAB_FAULT_LIFT, MOTOR_GRAB_FAULT_BELT,
        MOTOR_GRAB_FAULT_ARM, MOTOR_GRAB_FAULT_RDK, MOTOR_GRAB_FAULT_ODOM,
-        MOTOR_GRAB_FAULT_NEXT, MOTOR_GRAB_FAULT_CHASSIS };
+        MOTOR_GRAB_FAULT_NEXT, MOTOR_GRAB_FAULT_CHASSIS, MOTOR_GRAB_FAULT_TASK };
 typedef struct
 {
     uint8_t pick, step, reason;
     uint8_t rm_status;    /* ARM故障时地址7的驱动状态字 */
     uint16_t rm_target;   /* ARM故障时夹爪轴目标脉冲 */
     uint8_t rm_ready;     /* 夹爪轴反馈有效性 */
+    int32_t rm_position;  /* ARM故障时地址7回读的实际脉冲(2026-12-05)；无应答为INT32_MIN */
 } MotorGrabFault_t;
-/* 原料区故障快照：物料/步骤从1起；步骤0表示抓取前准备或等RDK。 */
+/* 原料区/站点故障快照：物料/步骤从1起；原料区步骤0表示抓取前准备或等RDK，
+   粗加工/暂存区步骤为放料状态机序号+1(1=底盘保持 2=取料定位 5=对环 6=下放 14=取回对环 ...)。 */
 void Motor_GrabGetFault(MotorGrabFault_t *out);
 typedef struct
 {

@@ -21,6 +21,9 @@ static volatile uint8_t reply_data[8];
 static volatile uint8_t reached;   /*位置模式到位回传: Data=[FD][9F][6B]*/
 static uint32_t clock_last, clock_ms;
 volatile LiftHomeDiag_t g_lift_home_diag;
+/* 当前回零对象: 仅Zdt_HomeProfile执行期间有效, 供以下回零辅助函数使用。 */
+static const ZdtHomeProfile_t *home;
+static volatile LiftHomeDiag_t *home_diag = &g_lift_home_diag;
 
 /* DWT gives an independent startup deadline, including CAN transmit/wait
  * time. Sample frequently so CYCCNT wrapping (about 25 s) is harmless. */
@@ -73,9 +76,9 @@ static void lift_prepare_reply(uint8_t code)
     /* Disarm first; an unrelated/late frame must not overwrite our reply. */
     reply_code = 0;
     reply_ready = 0;
-    g_lift_home_diag.command = code;
-    g_lift_home_diag.reply = 0;
-    g_lift_home_diag.length = 0;
+    home_diag->command = code;
+    home_diag->reply = 0;
+    home_diag->length = 0;
     reply_code = code;
 }
 
@@ -92,8 +95,8 @@ static LiftHomeResult_t lift_wait_reply(uint8_t size, uint32_t timeout_ms)
         Delay_ms(1);
     }
     reply_code = 0;
-    g_lift_home_diag.length = reply_size;
-    g_lift_home_diag.reply = reply_data[1];
+    home_diag->length = reply_size;
+    home_diag->reply = reply_data[1];
     if (reply_size != size) return LIFT_HOME_REJECTED;
     return LIFT_HOME_OK;
 }
@@ -111,11 +114,11 @@ static LiftHomeResult_t lift_command(uint8_t code)
         case 0x0E: Emm_V5_Reset_Clog_Pro(lift_addr); break;
         case 0xF3: Emm_V5_En_Control(lift_addr, true, false); break;
         case 0x4C:
-            /* RAM only, CW, sensorless; MCU explicitly starts each home. */
-            Emm_V5_Origin_Modify_Params(lift_addr, false, 2, 0,
-                LIFT_HOME_SPEED_RPM, LIFT_HOME_TIMEOUT_MS,
-                LIFT_STALL_SPEED_RPM, LIFT_STALL_CURRENT_MA,
-                LIFT_STALL_TIME_MS, false);
+            /* RAM only, sensorless; direction/speed/stall limits come from the caller. */
+            Emm_V5_Origin_Modify_Params(lift_addr, false, 2, home->dir,
+                home->speed_rpm, home->timeout_ms,
+                home->stall_speed_rpm, home->stall_current_ma,
+                home->stall_time_ms, false);
             break;
         case 0x9A: Emm_V5_Origin_Trigger_Return(lift_addr, 2, false); break;
         case 0x0A: Emm_V5_Reset_CurPos_To_Zero(lift_addr); break;
@@ -123,7 +126,7 @@ static LiftHomeResult_t lift_command(uint8_t code)
     }
     /* Reached response mode can return only 9A 9F after motion completes. */
     result = lift_wait_reply(3, code == 0x9A ?
-        LIFT_HOME_TIMEOUT_MS + 1000u : LIFT_REPLY_TIMEOUT_MS);
+        home->timeout_ms + 1000u : LIFT_REPLY_TIMEOUT_MS);
     if (result != LIFT_HOME_OK) return result;
     /* These are documented homing responses, not generic command ACKs.
      * Always verify fresh origin flags before stopping/clearing coordinates.
@@ -199,7 +202,7 @@ static LiftHomeResult_t lift_finish_home(void)
     result = lift_read(0x3A, S_FLAG, 3);
     if (result != LIFT_HOME_OK) return result;
     flags = reply_data[1];
-    g_lift_home_diag.motor_flags = flags;
+    home_diag->motor_flags = flags;
 
     /* A successful origin status does not include the separate stall
      * protection latch. Recover it once, only after confirmed homing. */
@@ -220,7 +223,7 @@ static LiftHomeResult_t lift_finish_home(void)
     result = lift_read(0x3B, S_OFLAG, 3);
     if (result != LIFT_HOME_OK) return result;
     flags = reply_data[1];
-    g_lift_home_diag.origin_flags = flags;
+    home_diag->origin_flags = flags;
     if ((flags & ORIGIN_READY) != ORIGIN_READY ||
         (flags & (ORIGIN_RUNNING | ORIGIN_FAULTS)))
         return LIFT_HOME_FAILED;
@@ -228,7 +231,7 @@ static LiftHomeResult_t lift_finish_home(void)
     result = lift_read(0x3A, S_FLAG, 3);
     if (result != LIFT_HOME_OK) return result;
     flags = reply_data[1];
-    g_lift_home_diag.motor_flags = flags;
+    home_diag->motor_flags = flags;
     if (!(flags & MOTOR_ENABLED) || (flags & MOTOR_STALL_PROTECT))
         return LIFT_HOME_NOT_READY;
     return LIFT_HOME_OK;
@@ -250,21 +253,40 @@ static void lift_abort(void)
 
 LiftHomeResult_t Lift_ZDT_HomeBeforeScheduler(uint8_t addr)
 {
+    ZdtHomeProfile_t profile;
+
+    profile.addr = addr;
+    profile.dir = 0u; /* CW/up */
+    profile.speed_rpm = LIFT_HOME_SPEED_RPM;
+    profile.timeout_ms = LIFT_HOME_TIMEOUT_MS;
+    profile.stall_speed_rpm = LIFT_STALL_SPEED_RPM;
+    profile.stall_current_ma = LIFT_STALL_CURRENT_MA;
+    profile.stall_time_ms = LIFT_STALL_TIME_MS;
+    profile.zero_tolerance = LIFT_ZERO_TOLERANCE;
+    return Zdt_HomeProfile(&profile, &g_lift_home_diag);
+}
+
+LiftHomeResult_t Zdt_HomeProfile(const ZdtHomeProfile_t *profile, volatile LiftHomeDiag_t *diag)
+{
     static const uint8_t setup_commands[] = {0x9C, 0x0E, 0xF3, 0xFE, 0x4C};
     LiftHomeResult_t result;
+    uint8_t saved_addr = lift_addr;
+    volatile LiftHomeDiag_t *saved_diag = home_diag;
     uint32_t start, position;
     uint8_t i, flags;
 
     /* Never use the broadcast address or an existing chassis address. */
-    if (addr <= 4) return LIFT_HOME_BAD_ADDRESS;
-    lift_addr = addr;
+    if (profile->addr <= 4) return LIFT_HOME_BAD_ADDRESS;
+    lift_addr = profile->addr;
+    home = profile;
+    home_diag = diag;
     reply_code = 0;
     reply_ready = 0;
-    g_lift_home_diag.command = 0;
-    g_lift_home_diag.reply = 0;
-    g_lift_home_diag.length = 0;
-    g_lift_home_diag.origin_flags = 0;
-    g_lift_home_diag.motor_flags = 0;
+    home_diag->command = 0;
+    home_diag->reply = 0;
+    home_diag->length = 0;
+    home_diag->origin_flags = 0;
+    home_diag->motor_flags = 0;
     CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
     DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
     clock_last = DWT->CYCCNT;
@@ -280,7 +302,7 @@ LiftHomeResult_t Lift_ZDT_HomeBeforeScheduler(uint8_t addr)
 
     result = lift_read(0x3B, S_OFLAG, 3);
     if (result != LIFT_HOME_OK) goto failed;
-    g_lift_home_diag.origin_flags = reply_data[1];
+    home_diag->origin_flags = reply_data[1];
     if ((reply_data[1] & ORIGIN_READY) != ORIGIN_READY ||
         (reply_data[1] & 0x30u) != 0)
     {
@@ -288,18 +310,18 @@ LiftHomeResult_t Lift_ZDT_HomeBeforeScheduler(uint8_t addr)
         goto failed;
     }
 
-    /* 直接向上回零，不再先向下预移动。 */
+    /* 直接按给定方向碰撞回零，不预先反向移动。 */
     Lift_ZDT_ReachedClear();
 
     result = lift_command(0x9A);
     if (result != LIFT_HOME_OK) goto failed;
     start = lift_now_ms();
     /* A fresh status is meaningful only after the trigger was acknowledged.
-     * Allow a driver already at the top to finish before our first poll. */
-    Delay_ms(LIFT_STALL_TIME_MS + 20u);
+     * Allow a driver already against the stop to finish before our first poll. */
+    Delay_ms(home->stall_time_ms + 20u);
     for (;;)
     {
-        if (lift_now_ms() - start >= LIFT_HOME_TIMEOUT_MS + 1000u)
+        if (lift_now_ms() - start >= home->timeout_ms + 1000u)
         {
             result = LIFT_HOME_TIMEOUT;
             goto failed;
@@ -307,7 +329,7 @@ LiftHomeResult_t Lift_ZDT_HomeBeforeScheduler(uint8_t addr)
         result = lift_read(0x3B, S_OFLAG, 3);
         if (result != LIFT_HOME_OK) goto failed;
         flags = reply_data[1];
-        g_lift_home_diag.origin_flags = flags;
+        home_diag->origin_flags = flags;
         if ((flags & ORIGIN_READY) != ORIGIN_READY || (flags & ORIGIN_FAULTS))
         {
             result = LIFT_HOME_FAILED;
@@ -327,14 +349,18 @@ LiftHomeResult_t Lift_ZDT_HomeBeforeScheduler(uint8_t addr)
     position = ((uint32_t)reply_data[2] << 24) |
                ((uint32_t)reply_data[3] << 16) |
                ((uint32_t)reply_data[4] << 8) | reply_data[5];
-    if (reply_data[1] > 1 || position > LIFT_ZERO_TOLERANCE)
+    if (reply_data[1] > 1 || position > home->zero_tolerance)
     {
         result = LIFT_HOME_ZERO_ERROR;
         goto failed;
     }
+    lift_addr = saved_addr;
+    home_diag = saved_diag;
     return LIFT_HOME_OK;
 
 failed:
     lift_abort();
+    lift_addr = saved_addr;
+    home_diag = saved_diag;
     return result;
 }

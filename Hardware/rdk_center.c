@@ -22,6 +22,7 @@
 #define RDK_GRAB_ACK_CMD 0x18u      /* RDK→STM32: 追踪命令应答 ACK(LEN=1 COLOR), 与UART7 0x18舵机帧同号不同串口 */
 #define RDK_PARTIAL_TIMEOUT_MS 50u
 #define RDK_QR_RETRY_MS 300u
+#define RDK_QR_EXIT_RETRIES 2u
 #define RDK_MODE_RETRY_MS 500u /* 首个对应模式的有效结果前持续重发；只用RTOS tick */
 
 static volatile uint8_t  rdk_enabled;
@@ -57,6 +58,7 @@ static uint8_t rdk_qr_digits[RDK_QR_DIGITS];
 static volatile uint32_t rdk_qr_frames;
 static volatile TickType_t rdk_qr_last_tick;
 static TickType_t rdk_qr_tx_tick; /* Start/Poll 均由电机任务调用。 */
+static uint8_t rdk_qr_exit_left;
 static uint8_t rx_buf[32];
 static uint8_t rx_index;
 static TickType_t rx_last_tick;
@@ -73,6 +75,7 @@ static void rdk_tx_byte(uint8_t byte)
 /* STM32 -> RDK: AA 55 10 01 MODE CHECK 0D 0A. */
 static void rdk_send_mode(uint8_t mode)
 {
+    if (mode != RDK_MODE_RAW) rdk_qr_exit_left = 0;
     rdk_tx_byte(0xAAu);
     rdk_tx_byte(0x55u);
     rdk_tx_byte(RDK_MODE_CMD);
@@ -430,7 +433,10 @@ void RDK_Qr_Start(void)
 
 void RDK_Qr_Stop(void)
 {
-    if (rdk_qr_enabled) RDK_Center_SendIdle();
+    if (!rdk_qr_enabled) return;
+    RDK_Center_SendIdle();
+    rdk_qr_tx_tick = xTaskGetTickCount();
+    rdk_qr_exit_left = RDK_QR_EXIT_RETRIES;
 }
 
 uint8_t RDK_Qr_Take(uint8_t digits[RDK_QR_DIGITS])
@@ -603,6 +609,7 @@ void RDK_Center_SendIdle(void)
 uint8_t RDK_Center_SendGrabColor(uint8_t color)
 {
     if (color < 1u || color > 6u) return 0;
+    rdk_qr_exit_left = 0;
     rdk_first_pending = 0; /* 颜色命令保持单发，不能被旧视觉模式重发覆盖。 */
     rdk_tx_byte(0xAAu);
     rdk_tx_byte(0x55u);
@@ -634,6 +641,12 @@ void RDK_Center_Poll(void)
     taskEXIT_CRITICAL();
     /* 仅重发模式字节，不清接收缓存/结果、不重启视觉或机械流程。 */
     if (resend && rdk_first_pending) rdk_send_mode(rdk_first_mode);
+    if (rdk_qr_exit_left && now - rdk_qr_tx_tick >= pdMS_TO_TICKS(RDK_QR_RETRY_MS))
+    {
+        rdk_qr_tx_tick = now;
+        --rdk_qr_exit_left;
+        rdk_send_mode(RDK_MODE_RAW);
+    }
     /* seen 由接收中断在第一帧完整校验后置位；取走结果也不重新开始重发。 */
     if (rdk_qr_enabled && !rdk_qr_seen &&
         now - rdk_qr_tx_tick >= pdMS_TO_TICKS(RDK_QR_RETRY_MS))

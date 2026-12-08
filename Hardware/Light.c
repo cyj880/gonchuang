@@ -44,6 +44,6 @@ void Light_Init(void)
 void Light_SetPercent(uint8_t percent)
 {
     if (percent > 100u) percent = 100u;
-    /* CCR=0全低，CCR=ARR+1全高；不影响舵机TIM5、蜂鸣器TIM12。 */
+    /* CCR=0全低，CCR=ARR+1全高；不影响舵机TIM4/TIM5、蜂鸣器TIM12。 */
     TIM_SetCompare2(TIM8, (uint16_t)(percent * (LIGHT_PWM_PERIOD / 100u)));
 }

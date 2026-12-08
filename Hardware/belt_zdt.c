@@ -1,9 +1,10 @@
 #include "belt_zdt.h"
+#include "lift_zdt.h"
 #include "Emm_V5.h"
 #include "FreeRTOS.h"
 #include "task.h"
 
-/* 底部同步带(地址5): 位置读回 + 到位回传捕获，上电位置为0，不自动回零。
+/* 底部同步带(地址5): 位置读回 + 到位回传捕获 + 上电碰撞回零(复用lift_zdt.c的Zdt_HomeProfile)。
    应答帧格式与丝杆(lift_zdt.c)同款: ExtId=(addr<<8)|包序, Data[0]=功能码, 尾字节0x6B。
    到位回传帧(Response=Other时): Data=[FD][9F][6B], DLC=3。 */
 
@@ -87,4 +88,23 @@ uint8_t Belt_ZDT_QueryPos(int32_t *pos)
     if (reply_buf[1] == 1u) *pos = -*pos; /* 符号字节: 1=负坐标 */
     if (BELT_POS_POSITIVE_DIR == 1u) *pos = -*pos;
     return 1;
+}
+
+volatile LiftHomeDiag_t g_belt_home_diag;
+
+/* 回零期间地址5的应答由Lift_ZDT_OnCanRx按Zdt_HomeProfile临时切换的地址捕获，
+   本文件的中断入口不参与(其等待依赖调度器)。 */
+LiftHomeResult_t Belt_ZDT_HomeBeforeScheduler(void)
+{
+    ZdtHomeProfile_t profile;
+
+    profile.addr = BELT_ZDT_ADDR;
+    profile.dir = BELT_HOME_DIR;
+    profile.speed_rpm = BELT_HOME_SPEED_RPM;
+    profile.timeout_ms = BELT_HOME_TIMEOUT_MS;
+    profile.stall_speed_rpm = BELT_STALL_SPEED_RPM;
+    profile.stall_current_ma = BELT_STALL_CURRENT_MA;
+    profile.stall_time_ms = BELT_STALL_TIME_MS;
+    profile.zero_tolerance = BELT_ZERO_TOLERANCE;
+    return Zdt_HomeProfile(&profile, &g_belt_home_diag);
 }

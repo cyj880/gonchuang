@@ -23,6 +23,23 @@
 
 #define LCD_ODOM_PERIOD_MS  100     /*ODOM主页面刷新周期：100ms*/
 
+/* 地址7故障快照：驱动状态字、目标脉冲、实际停留脉冲(rdy: 0=掉线/堵转标志/超时未到位)。
+   (2026-12-05)原先画在y=112，随即被同一行的pos:/From:盖住；改为整页最后画在y=110。 */
+static void lcd_odom_arm_fault_line(void)
+{
+    MotorGrabFault_t fault;
+    char position[8];
+
+    Motor_GrabGetFault(&fault);
+    if (!Motor_NoNext() || fault.reason != MOTOR_GRAB_FAULT_ARM) return;
+    if (fault.rm_position == ARM_ZDT_POS_NONE) snprintf(position, sizeof(position), "-----");
+    else snprintf(position, sizeof(position), "%ld", (long)fault.rm_position);
+    LCD_SetColor(LCD_YELLOW);
+    LCD_Printf(0, 110, LCD_6X8, "7:%02X T%-4u P%-5s R%u   ",
+               (unsigned)fault.rm_status, (unsigned)fault.rm_target, position,
+               (unsigned)fault.rm_ready);
+}
+
 /* ================= ODOM 主页面 ================= */
 
 /* cmd 行：最近收到的定位/脉冲命令(命令字/参数/累计帧数)，收到新帧即变化 */
@@ -42,18 +59,13 @@ static void lcd_odom_cmd_line(void)
     else if (Motor_NoNext())
     {
         MotorGrabFault_t fault;
-        static const char *const reason[] = {"", "LIFT", "BELT", "RM", "RDK", "ODOM", "NEXT", "HOLD"};
+        static const char *const reason[] = {"", "LIFT", "BELT", "RM", "RDK", "ODOM", "NEXT", "HOLD", "TASK"};
         Motor_GrabGetFault(&fault);
         if (fault.reason > MOTOR_GRAB_FAULT_NONE && fault.reason < sizeof(reason) / sizeof(reason[0]))
             LCD_Printf(0, 64, LCD_6X8, "no next G%uS%u %-4s ",
                        (unsigned)fault.pick, (unsigned)fault.step, reason[fault.reason]);
         else
             LCD_Printf(0, 64, LCD_6X8, "no next %-13s", Motor_NoNextState());
-        /* 地址7故障快照：驱动状态字、目标脉冲及通信状态。 */
-        if (fault.reason == MOTOR_GRAB_FAULT_ARM)
-            LCD_Printf(0, 112, LCD_6X8, "7:%02X T:%4u rdy:%u ",
-                       (unsigned)fault.rm_status, (unsigned)fault.rm_target,
-                       (unsigned)fault.rm_ready);
     }
     else if (c.type == CMD_ARM_POS)
     {
@@ -194,8 +206,9 @@ static void lcd_odom_center_line(void)
         snprintf(line, sizeof(line), "7 T:%u status:%02X",
                  (unsigned)Arm_ZDT_Target(), (unsigned)Arm_ZDT_Status());
         LCD_Printf(0, 76, LCD_6X8, "%-21s", line);
-        snprintf(line, sizeof(line), "ready:%u at:%u",
-                 (unsigned)Arm_ZDT_Ready(), (unsigned)Arm_ZDT_AtTarget());
+        snprintf(line, sizeof(line), "link:%u at:%u late:%u",
+                 (unsigned)Arm_ZDT_LinkOk(), (unsigned)Arm_ZDT_AtTarget(),
+                 (unsigned)Arm_ZDT_Late()); /*late=1: 已超1秒放行且仍未到位*/
         LCD_Printf(0, 86, LCD_6X8, "%-21s", line);
         if (!(grab.axes & MOTOR_GRAB_WAIT_LIFT)) snprintf(line, sizeof(line), "L:--");
         else snprintf(line, sizeof(line), "L:9F:%c T:%ld",
@@ -206,7 +219,7 @@ static void lcd_odom_center_line(void)
                       grab.feedback & MOTOR_GRAB_WAIT_BELT ? 'Y' : 'N', (long)grab.belt_target);
         LCD_Printf(0, 110, LCD_6X8, "%-21s", line);
         LCD_Printf(0, 122, LCD_6X8, "%-21s", "");
-        LCD_Printf(0, 134, LCD_6X8, "%-21s", "ARM7 max 5s");
+        LCD_Printf(0, 134, LCD_6X8, "%-21s", "ARM7 0.8s, step8 1s");
         snprintf(line, sizeof(line), "step time:%2lus", (unsigned long)(grab.elapsed_ms / 1000u));
         LCD_Printf(0, 146, LCD_6X8, "%-21s", line);
         return;
@@ -367,6 +380,7 @@ static void lcd_draw_odom(void)
         LCD_Printf(0, 110, LCD_6X8, "pos:%-17ld", (long)Motor_RoutePos(o.enc_pos[ODOM_POS_AXIS]));
     }
     lcd_odom_center_line();
+    lcd_odom_arm_fault_line(); /* 覆盖同一行的pos:, 放在最后画才不会被盖住。 */
 }
 
 /* 100ms 数值行刷新：等宽字体，格式左对齐补空格，覆盖上一次的旧数字 */
@@ -394,6 +408,7 @@ static void lcd_update_odom(void)
         LCD_Printf(0, 110, LCD_6X8, "pos:%-17ld", (long)Motor_RoutePos(o.enc_pos[ODOM_POS_AXIS]));
     }
     lcd_odom_center_line();
+    lcd_odom_arm_fault_line();
 }
 
 /* ================= 任务主体 ================= */

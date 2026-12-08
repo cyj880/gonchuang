@@ -15,7 +15,7 @@
 <main>
 <section class="card">
 <h2 style="margin-top:0;font-size:19px">连接与启动</h2>
-<div class="row"><select id="baud" aria-label="串口波特率"><option>115200</option></select><button id="connect">连接串口</button><button id="disconnect" disabled>断开</button><span id="connection">未连接</span></div>
+<div class="row"><select id="baud" aria-label="串口波特率"><option>115200</option></select><select id="serialMode" aria-label="连接方式"><option value="auto" selected>自动</option><option value="usb">WebUSB(手机)</option><option value="serial">Web Serial(电脑)</option></select><button id="connect">连接串口</button><button id="disconnect" disabled>断开</button><span id="connection">未连接</span></div>
 <label for="lightPct">灯光目标亮度：<span id="lightValue">60</span>%</label>
 <input type="range" id="lightPct" value="60" min="0" max="100" step="1" style="padding:0">
 <div class="row"><button id="lightApply" disabled>设置灯光亮度</button><button id="lightOff" disabled>关闭灯光</button></div>
@@ -30,13 +30,13 @@
 </section>
 <section class="card">
 <h2 style="margin-top:0;font-size:19px">本次执行流程</h2>
-<p class="note">原料区夹紧93°，到站张开25°，入槽松爪20°。270°槽位为30°/150°/270°。</p>
+<p class="note">原料区夹紧98°，到站张开30°，入槽松爪45°。270°舵机的A/B/C槽位为30°/150°/270°。</p>
 <ol>
-<li>当前朝向记为90°；A槽30°，同步带7040、夹爪轴3010脉冲、丝杆2000脉冲准备，夹爪25°张开；丝杆优先到位反馈，最多等1秒。</li>
+<li>当前朝向记为90°；A槽30°，同步带7040、夹爪轴3010脉冲、丝杆2000脉冲准备，夹爪30°张开；丝杆优先到位反馈，最多等1秒。</li>
 <li>视觉中心定位到(320,240)±3像素；停车100ms建立四轮位置保持后，仅RM转到435°，丝杆保持2000，取消丝杆21000指令及等待。</li>
 <li>只发送一次当前颜色，等待新版10字节0x11状态帧：STATE=5、颜色匹配且REGION=1/2/3；首个匹配报告最多等30秒。</li>
 <li>锁存首个匹配区域并自动抓取：1中下同步带7150/夹爪轴1191脉冲/丝杆22000；2左上同步带6450/夹爪轴4035脉冲/丝杆22000；3右上同步带7850/夹爪轴4035脉冲/丝杆22000。首组并行，夹爪轴确认到位后才继续。</li>
-<li>三区共用：93°夹紧等400ms → 仅右上夹爪轴单独到3572脉冲（确认到位，中下/左上跳过）→ 丝杆14200固定等300ms → 同步带1540与夹爪轴66脉冲同时下发 → 丝杆20000固定等500ms → 20°张开固定等300ms。</li>
+<li>三区共用：98°夹紧固定等600ms → 仅右上前两块夹爪轴单独到3572脉冲（确认到位，中下/左上跳过，第三块右上也跳过）→ 丝杆14200固定等300ms → 同步带1540与夹爪轴66脉冲同时下发 → 丝杆20000固定等500ms → 45°松开固定等300ms。</li>
 <li>前两块：同步带7100、丝杆2000、夹爪轴2812脉冲同时返回；270°舵机转下一槽，不等待。然后单发下一块颜色，重新等区域报告。</li>
 <li>第三块：先同时下发同步带1540、丝杆12500、夹爪轴66脉冲收起；从下发满100ms且夹爪轴到位后，270°舵机再回A槽30°，不等舵机反馈，随后继续。采用RTOS tick计时，不阻塞其他任务；夹爪轴最多等5秒，未到位报错。本页独立1E完成后停车；真实路线沿原回位流程继续。</li>
 <li>06随时中止并清除记录。等待每块首报告最多30秒，抓取期间使用各动作独立等待时间。旧LEN=2帧不兼容。</li>
@@ -193,7 +193,7 @@ function usbWrapPort(dev){
             let r;
             try{r=await dev.read();}
             catch(e){if(cancelled) return {value:undefined,done:true}; throw e;}
-            if(r.data&&r.data.byteLength) return {value:r.data,done:false};
+            if(r.data&&r.data.byteLength){const data=r.data;const value=data instanceof Uint8Array?data:new Uint8Array(data.buffer,data.byteOffset,data.byteLength);return {value,done:false};}
           }
         },
         cancel:async()=>{cancelled=true;},
@@ -230,21 +230,23 @@ function usbErrText(e){
   if(e&&e.name==='NoUsb') return e.message;
   return s;
 }
-async function openAnyPort(baud){
-  if(navigator.serial){
+async function openAnyPort(baud,mode){
+  if(mode==='auto') mode=/Android|Mobile/i.test(navigator.userAgent)?'usb':(navigator.serial?'serial':'usb');
+  if(mode==='serial'){
+    if(!navigator.serial) throw Error('当前浏览器不支持 Web Serial；手机请选择 WebUSB。');
     const p=await navigator.serial.requestPort();
     await p.open({baudRate:baud,dataBits:8,stopBits:1,parity:'none',flowControl:'none'});
     return p;
   }
-  if(navigator.usb&&navigator.usb.requestDevice) return usbOpen(baud);
-  throw Error('当前浏览器不支持网页串口：请用 Chrome / Edge 打开本页');
+  if(mode==='usb') return usbOpen(baud);
+  throw Error('未知连接方式，请选择自动、WebUSB 或 Web Serial');
 }
 if(navigator.usb) navigator.usb.addEventListener('disconnect',e=>{
   if(!usbDev||e.device!==usbDev) return;
   usbDev=null;
   if(port){ port=null; reading=false; cancelPending(Error('USB 设备已拔出')); $('connection').textContent='已断开'; controls(); status('USB 设备已拔出，连接已断开。'); }
 });
-$('connect').onclick=async()=>{if(port||busy)return;busy=true;controls();try{const baud=Number($('baud').value);const selected=await openAnyPort(baud);port=selected;reading=true;rx=[];running=false;$('connection').textContent='已连接 @'+baud;status('已连接，可以启动原料区。');readLoop(selected)}catch(e){status(usbErrText(e))}finally{busy=false;controls()}};
+$('connect').onclick=async()=>{if(port||busy)return;busy=true;controls();try{const baud=Number($('baud').value);const selected=await openAnyPort(baud,$('serialMode').value);port=selected;reading=true;rx=[];running=false;$('connection').textContent='已连接 @'+baud+(selected.kind==='usb'?' · WebUSB':' · Web Serial');status('已连接，可以启动原料区。');readLoop(selected)}catch(e){status(usbErrText(e))}finally{busy=false;controls()}};
 $('disconnect').onclick=async()=>{epoch++;reading=false;cancelPending(Error('主动断开'));if(reader)try{await reader.cancel()}catch(e){}status('已断开；断开串口不会自动停止车端动作。');controls()};
 $('start').onclick=async()=>{if(busy||running)return;let digits;try{digits=taskBytes()}catch(e){status(e.message);return}busy=true;const token=++epoch;controls();try{status('正在注入任务码…');await command(frame(0x1B,digits));if(token!==epoch)return;status('正在启动原料区…');running=true;await command(frame(0x1E,[Number($('batch').value)]));if(token!==epoch)return;status('车端已确认启动，当前朝向已记为90°。正在定位并等待三区报告，按区域自动抓取三块，返回后发送下一物料颜色；进度与故障请看车载屏。')}catch(e){if(token===epoch)status(e.message)}finally{busy=false;controls()}};
 $('abort').onclick=async()=>{epoch++;cancelPending(Error('已中止'));busy=true;controls();try{await command(frame(6));running=false;status('车端已确认中止，机构停止，夹爪保持当前角度。')}catch(e){status(e.message)}finally{busy=false;controls()}};

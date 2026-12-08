@@ -99,10 +99,28 @@ from material_grasp import GraspParams, STATE_READY
 from material_color_detect import DEFAULT_CONFIG, COLOR_NAMES, draw_debug_label
 from stacked_detector import StackedDetector
 from line_yaw import BandLineFinder
+from ring_refine import RingRefiner
 
 
 # ---------------------------------------------------------------------------
 # 串口协议（移植自 ring_serial_protocol.py，语义原样）
+#
+# 一帧长这样：  AA 55  命令  长度  载荷……  校验和  0D 0A
+#   帧头 AA 55、帧尾 0D 0A 固定不变；“长度”是载荷的字节数；校验和 =
+#   （命令 + 长度 + 载荷各字节）加起来取低 8 位。
+# 例：STM32 让视觉进 raw 模式 → AA 55 10 01 00 11 0D 0A
+# 所有发出去的帧都由下面的 encode_frame() 拼出来；收进来的由 FrameParser 拆开。
+#
+# 命令号一览（方向以视觉端为准）：
+#   0x10  收  模式命令，STM32 → 视觉，载荷 1 字节模式号（material_track 再带 1 字节颜色）
+#   0x11  发  物料状态/夹取帧，视觉 → STM32
+#   0x12  发  旧版圆环结果帧（没有工位编号），0x13 借用它的打包函数
+#   0x13  发  圆环结果（带工位编号 1/2/3），圆环模式 30Hz 发这个
+#   0x14  发  码垛结果（中环圆心和 yaw）
+#   0x18  发  物料追踪命令的应答
+#   0x19  发  扫码结果（任务码）
+# 模式号：0 raw、1 ring、2 material_all、3 material_track、4 turntable、
+#         5 stacked、6 qr
 # ---------------------------------------------------------------------------
 HEAD = b"\xAA\x55"
 TAIL = b"\x0D\x0A"
@@ -114,26 +132,28 @@ STACKED_RESULT = 0x14
 MATERIAL_TRACK_ACK = 0x18
 QR_RESULT = 0x19
 QR_MODE = 0x06
-QR_PERIOD_S = 0.10
+QR_PERIOD_S = 0.10          # 扫码结果重发的间隔（秒）
 
 RAW, RING = 0, 1
 MATERIAL_ALL, MATERIAL_TRACK, TURNTABLE, STACKED = 2, 3, 4, 5
 
-MODE_NAMES = {
+MODE_NAMES = {              # 模式号 → 模式名
     RAW: "raw", RING: "ring", MATERIAL_ALL: "material_all",
     MATERIAL_TRACK: "material_track", TURNTABLE: "turntable", STACKED: "stacked",
     QR_MODE: "qr",
 }
 NAME_TO_MODE = {v: k for k, v in MODE_NAMES.items()}
-IMAGE_W, IMAGE_H = 640, 480
+IMAGE_W, IMAGE_H = 640, 480     # 处理分辨率；标定、各模式的像素尺寸都按它来
 
 # 相机分工（按 USB ID 认设备，/dev/videoN 编号随枚举顺序变化不可靠）
 #   cam1 = HJ USB 2.0 Camera（0c45:636b）——识别主相机，0~5 全部识别模式
 #   cam2 = UNIQUESKY_CAR_CAMERA（1bcf:0b09）——扫码相机，只在 qr 模式/预览时用
+# 值是 (厂商号, 产品号)，换相机型号时改这里
 CAMERA_IDS = {'cam1': ('0c45', '636b'), 'cam2': ('1bcf', '0b09')}
 
 
 def _read_text(path):
+    """读一个文本文件并去掉首尾空白；读不到返回空串。用来读 /sys 下面的小文件。"""
     try:
         with open(path) as f:
             return f.read().strip()
@@ -147,6 +167,9 @@ def resolve_camera(spec):
     cam1 = HJ（0c45:636b，识别主相机），cam2 = UNIQUESKY（1bcf:0b09，
     扫码相机）；其它写法（如 /dev/video2、/dev/v4l/by-id/...）原样返回。
     找不到时也原样返回，交给 Camera 报错并重试。
+
+    为什么不直接写 /dev/video0：同一个相机每次插拔、重启后分到的编号都可能
+    变，但它的 USB 厂商号和产品号不变，所以每次启动时按这两个号去找。
     """
     if spec not in CAMERA_IDS:
         return spec, spec
@@ -154,10 +177,13 @@ def resolve_camera(spec):
     for node in sorted(glob.glob('/sys/class/video4linux/video*')):
         if _read_text(node + '/index') != '0':      # 只认采集节点
             continue
+        # 一台相机会占两个 /dev/videoN：一个采集、一个输出/元数据，index=0 的
+        # 才是采集节点。下面从节点真实路径里取出它所在的 USB 端口（形如 1-1.4）
         match = re.search(r'/(\d+-\d+(?:\.\d+)*):1\.\d+/video4linux/video\d+$',
                           os.path.realpath(node))
         if match is None:
             continue
+        # 拿端口号去 /sys/bus/usb/devices/ 下查这台设备的厂商号、产品号
         port = match.group(1)
         vid = _read_text('/sys/bus/usb/devices/%s/idVendor' % port)
         pid = _read_text('/sys/bus/usb/devices/%s/idProduct' % port)
@@ -168,10 +194,15 @@ def resolve_camera(spec):
 
 
 def _checksum(command, payload):
+    """校验和 =（命令 + 长度 + 载荷各字节之和）取低 8 位。"""
     return (command + len(payload) + sum(payload)) & 0xFF
 
 
 def encode_frame(command, payload=b""):
+    """把命令号和载荷拼成一帧：AA 55 + 命令 + 长度 + 载荷 + 校验和 + 0D 0A。
+
+    所有发给 STM32 的帧最后都经过这里。command 必须是 0~255，载荷最多 255
+    字节，否则抛 ValueError。"""
     if not 0 <= command <= 0xFF:
         raise ValueError("command must fit in one byte")
     if len(payload) > 0xFF:
@@ -181,7 +212,10 @@ def encode_frame(command, payload=b""):
 
 
 def encode_mode(mode, color=None):
-    """0x10 模式选择帧（STM32→视觉）。"""
+    """0x10 模式选择帧（STM32→视觉）。
+
+    把模式号打包成一帧；material_track 必须再带颜色号 1~6，其它模式不能带。
+    主要给自检脚本（tools/verify_protocol_modes.py）造测试帧用。"""
     if mode not in MODE_NAMES:
         raise ValueError("unknown mode: %s" % mode)
     if mode == MATERIAL_TRACK:
@@ -196,6 +230,10 @@ def encode_mode(mode, color=None):
 
 
 def decode_mode(payload):
+    """拆 0x10 命令的载荷，返回 (模式号, 颜色号)；载荷不合法返回 None。
+
+    颜色号只有 material_track 有（1~6），其它模式是 None。非法载荷直接当
+    没收到，不报错。"""
     if not payload or payload[0] not in MODE_NAMES:
         return None
     mode = payload[0]
@@ -209,6 +247,8 @@ def decode_mode(payload):
 
 
 def mode_command(mode, color=None):
+    """把模式号翻译成 ModeManager 认的模式字符串，例如 (3, 2) →
+    'material_track 2'、(1, None) → 'ring'。载荷不合法抛 ValueError。"""
     decoded = decode_mode(bytes((mode,)) if color is None else
                           bytes((mode, color)))
     if decoded is None:
@@ -221,7 +261,10 @@ def mode_command(mode, color=None):
 
 
 def ring_yaw(sites):
-    """站点基线角：右/下为正；单点无方向。"""
+    """站点基线角（度）：最左和最右两个工位连线的角度。
+
+    图像坐标 x 向右、y 向下，所以连线水平向右是 0°，向下为正。不足两个点、
+    或两个点重合时没有方向，返回 None。"""
     points = sorted((float(s["x"]), float(s["y"])) for s in sites)
     if len(points) < 2 or points[0] == points[-1]:
         return None
@@ -234,13 +277,18 @@ def encode_ring_result(sites, yaw=None):
     """0x12：0~3 环快照，绝对 640x480 像素，小端。
 
     yaw=None 时按站点坐标现算基线角（原行为）；显式传入（如基准线角）
-    则覆盖——0x13 线角优先移植使用，帧格式不变。"""
+    则覆盖——0x13 线角优先移植使用，帧格式不变。
+
+    载荷布局：环数(1字节) + 有无yaw(1字节) + yaw×100(2字节,带符号) +
+    每环 x(2字节) + y(2字节)。环按 x 从小到大排。0x12 是旧版格式（不带
+    工位编号），现在圆环模式实际发的是 0x13，它借用了这里的打包。"""
     points = []
     for site in sites:
         x, y = float(site["x"]), float(site["y"])
         if not math.isfinite(x) or not math.isfinite(y) or \
                 not (0 <= x < IMAGE_W and 0 <= y < IMAGE_H):
             raise ValueError("ring coordinate outside 640x480")
+        # 取整后夹到画面内：x 最大 639、y 最大 479（坐标从 0 数起）
         points.append((min(639, int(round(x))), min(479, int(round(y)))))
     if len(points) > 3 or len(set(points)) != len(points):
         raise ValueError("expected at most three distinct ring centers")
@@ -255,9 +303,15 @@ def encode_ring_result(sites, yaw=None):
 
 def encode_identified_ring_result(sites, yaw=None):
     """0x13：固定工位编号（0=未知），部分观测不重编号；yaw 显式传入时
-    覆盖坐标现算值（圆环模式基准线角优先），None 保持原行为。"""
+    覆盖坐标现算值（圆环模式基准线角优先），None 保持原行为。
+
+    载荷布局：环数 + 有无yaw + yaw×100（这 4 个字节和 0x12 相同），
+    然后每环 5 字节 = 编号(1字节) + x(2字节) + y(2字节)。sites 里每个
+    元素是 {'x':.., 'y':.., 'id':..}，id 是 1/2/3，没确认编号时是 0。"""
     sites = list(sites)
     legacy = encode_ring_result(sites, yaw)
+    # 环的顺序必须和 encode_ring_result 里排好的一致（先按 x、再按 y），
+    # 这样才能把编号插到对应的坐标前面
     ordered = sorted(sites, key=lambda s: (min(639, int(round(float(s['x'])))),
                                            min(479, int(round(float(s['y']))))))
     payload = legacy[4:8]
@@ -269,6 +323,7 @@ def encode_identified_ring_result(sites, yaw=None):
         if identity and identity in seen:
             raise ValueError('duplicate fixed ring id')
         seen.add(identity)
+        # legacy[8 + 4*index : 12 + 4*index] 就是第 index 个环的 x、y 四个字节
         payload += bytes((identity,)) + legacy[8 + 4 * index:12 + 4 * index]
     return encode_frame(RING_IDENTIFIED_RESULT, payload)
 
@@ -284,6 +339,7 @@ def encode_material_state_frame(state, color, region=0):
     无有效区 → STATE=0/1/6 且 REGION=0；单片机抓取条件 = STATE==5
     且 COLOR==期望，按 REGION 对应机构位姿（乙路线：每抓一次重发
     一条同色命令开新周期，同色重臂保留 motion_confirmed）。"""
+    # 载荷就是三个字节：状态、颜色、抓取区
     if not 0 <= int(state) <= 6:
         raise ValueError("state must fit material_grasp enum 0..6")
     if not 1 <= int(color) <= 6:
@@ -318,12 +374,15 @@ def encode_stacked_result(result):
     flags = 1 if detected else 0
     center = result.get('middle_center_px') or {}
     u = v = yaw = 0
+    # 圆心夹到画面范围内（x 0~639、y 0~479），因为 U、V 是不带符号的 16 位数
     if detected and center:
         u = min(639, max(0, int(round(float(center.get('x', 0.0))))))
         v = min(479, max(0, int(round(float(center.get('y', 0.0))))))
     station_yaw = result.get('station_yaw_deg')
     if detected and station_yaw is not None:
         yaw = max(-32768, min(32767, int(round(float(station_yaw) * 100))))
+    # <BHHh：FLAGS 1 字节、U 和 V 各 2 字节（不带符号）、YAW 2 字节（带符号），
+    # 都是 小端 = 低位字节在前
     return encode_frame(STACKED_RESULT, struct.pack('<BHHh', flags, u, v, yaw))
 
 
@@ -343,12 +402,26 @@ def encode_task_qr(text):
 
 
 class FrameParser:
-    """增量解析器：容忍噪声、正确分帧（移植原实现）。"""
+    """串口接收的解析器：从一连串字节里把完整的帧拆出来（移植原实现）。
+
+    为什么需要它：串口数据是字节流，一次可能只到半帧，也可能好几帧连着到，
+    中间还可能混进噪声。所以要把收到的字节先攒进缓冲区，再从中找“帧头对、
+    长度对、帧尾对、校验和对”的完整帧；对不上的字节当噪声丢掉。"""
 
     def __init__(self):
+        """缓冲区：攒着收到了但还没解析的字节。"""
         self._buffer = bytearray()
 
     def feed(self, data):
+        """喂进新收到的字节，返回这次解出来的 [(命令号, 载荷), ...]。
+
+        反复做下面几件事，直到缓冲区里凑不出完整的一帧：
+          ① 丢掉帧头 AA 55 之前的字节（噪声）；最后单独剩一个 AA 时留着，
+             它可能是下一帧的开头；
+          ② “长度”字段大于 64 的不合法，丢一个字节重新找帧头；
+          ③ 按长度算出整帧还差多少字节，不够就等下次再收；
+          ④ 帧尾不是 0D 0A、或校验和不对，丢一个字节重新找；
+          ⑤ 四样都对，取出 (命令号, 载荷)，整帧从缓冲区删掉。"""
         self._buffer.extend(data)
         frames = []
         while True:
@@ -362,12 +435,14 @@ class FrameParser:
                 break
             if start:
                 del self._buffer[:start]
+            # 到这里缓冲区开头一定是 AA 55；command 在第 3 个字节，length 在第 4 个
             if len(self._buffer) < 4:
                 break
             length = self._buffer[3]
             if length > 64:
                 del self._buffer[0]
                 continue
+            # 整帧 = 帧头 2 + 命令 1 + 长度 1 + 载荷 + 校验和 1 + 帧尾 2
             total = 2 + 1 + 1 + length + 1 + len(TAIL)
             if len(self._buffer) < total:
                 break
@@ -387,6 +462,13 @@ class FrameParser:
 
 # ---------------------------------------------------------------------------
 # RingModeWorker：ring 模式工作线程（最新帧信箱 + 检测管道）
+#
+# 圆环模式每帧做的事（细节见 _process 的说明）：
+#   去畸变 → 灰度 → 高斯模糊 → CLAHE 提对比度 → 霍夫找圆 → 覆盖率验证 →
+#   同心分组成“环组” → 跟踪器确认 → 精修圆心 → 选出三工位 → 找基准线定 yaw →
+#   画图、发布结果
+# 窗口上看到的：绿色粗圈 = 每组的最外环，青色十字 = 圆心，ID1/2/3 从左到右，
+# 品红色直线 = 找到的基准线；标题里的 ref=精修成功的组数/组数。
 # ---------------------------------------------------------------------------
 class RingModeWorker(ModeWorker):
     """圆环检测 + 码垛式基准线定 yaw（线角优先、基线角兜底，2026-11-14）。
@@ -396,50 +478,115 @@ class RingModeWorker(ModeWorker):
     边界侧黑线明显）距环心线半个实测间距（=75mm，理论 73.2px）处找
     边界线——线角优先，失线回退三环基线角；EMA 平滑 + 15° 跳变吸附。
     无冻结状态（offset 每帧由实测间距现算），原 LineAssist 的
-    "学习垂距过时→永不重捕获"一类缺陷结构性不存在。"""
+    "学习垂距过时→永不重捕获"一类缺陷结构性不存在。
 
-    # yaw EMA 新值权重（码垛录像寻优值移植；圆环现场偏滞后/偏抖可调）
+    圆心（2026-12-06）：霍夫对同一组同心环只留得票最高的一个圆，最外环基本
+    不出圆。所以霍夫只给圆心初值，确认后的三组各自由 ring_refine.RingRefiner
+    沿半径找线——四个外环各自出圆、合成一个圆心；找不到可辨认的线的组保持
+    霍夫结果。窗口上每组只画最外环；--no-refine 关闭，回到只用霍夫。
+
+    要调参看哪里（按“先调哪个”排序）：
+      - det_args：霍夫参数（param1、param2、min_r/max_r、min_dist），在 main
+        里构造，含义见 RingDetector（ring_hough_standalone.py）；
+      - _reset_state()：跟踪器的确认帧数、平滑方式，CLAHE 的强度；
+      - YAW_EMA_W：yaw 平滑力度；
+      - 精修的门限：ring_refine.py 的 RingRefiner 类常量；
+      - select_three 的 expected_spacing、min_span_ratio：场地尺寸变了要改。"""
+
+    # yaw EMA 新值权重（码垛录像寻优值移植；圆环现场偏滞后/偏抖可调）。
+    #   每帧 yaw = 旧值 + YAW_EMA_W ×（新测值 − 旧值）。越接近 1 越跟手但越抖，
+    #   越小越稳但越滞后。
     YAW_EMA_W = 0.8
 
-    def __init__(self, und, det_args, blur_k=3):
+    def __init__(self, und, det_args, blur_k=3, refine=True):
+        """und：去畸变器（camera_base.Undistorter）；det_args：霍夫参数，
+        见 main 里的构造；blur_k：高斯模糊的核大小（3/5/7，越小环线越锐）；
+        refine：是否开启圆环组精修（命令行 --no-refine 关闭）。"""
         super().__init__('ring-worker')
         self.und = und
         self.det_args = det_args
         self.blur_k = blur_k
+        self.refine = refine
         self._clear_output()
         self._start_worker()
 
     def _clear_output(self):
+        """清空输出。输出字段（显示和发送线程会来读，读时要拿着 self.lock）：
+        latest_sites  [{'x','y','id'}] 三个工位的圆心，id 从左到右 1/2/3；
+                      没凑够三组时是已确认的组，id=0 表示编号未知
+        latest_yaw    发给下位机的 yaw（度），没有就是 None
+        latest_line_source  yaw 是怎么来的：'line' 基准线 / 'baseline' 三环
+                      连线 / 'none'
+        latest_refined 精修成功的组数（窗口标题里的 ref）
+        latest_canvas 画好标注的画面
+        latest_source_ns 这一帧的采集时刻，发送线程用它判断结果过没过期"""
         super()._clear_output()
         self.latest_sites = []
         self.latest_time = None
         self.latest_yaw = None
         self.latest_line_source = 'none'
+        self.latest_refined = 0
 
     def _reset_state(self):
+        """进入圆环模式时新建各种“有记忆”的对象。各参数的含义：
+        GroupTracker（跟踪器，ring_hough_standalone.py）：
+          assoc_dist=60    新检出的组离已有轨迹 60 像素以内才算同一个组。
+                           必须小于工位间距（152 像素），否则相邻工位会被并成一个
+          confirm_hits=8  累计命中 8 帧才确认是真正的环组（挡掉闪一两帧的假圆）。
+                           调小出结果快但容易误检，调大稳但启动慢
+          miss_tol=3       连丢超过 3 帧，命中计数清零重来
+          remove_misses=8  连丢超过 8 帧，这条轨迹删除
+          display_hold=2   已确认的组偶尔丢 1~2 帧仍然照常输出（防闪烁）
+          smooth_mode='alphabeta'  圆心平滑用 α-β 滤波（默认 α=0.3、β=0.15）；
+                           'ema' 是简单平均（smooth_w 是新值权重），'median' 是
+                           取最近几帧的中位数
+        CLAHE：把画面切成 8x8 个小块分别拉对比度，压掉过亮的部分。光线不匀、
+               有局部反光时靠它。clipLimit 越大拉得越狠（3.0 是实测值）。
+        _line_sign：基准线在环心连线的哪一侧找。-1.0 = 上方（现在的安装
+               朝向），+1.0 = 下方。换了小车朝向、线找不到了，改这里。"""
         self._tracker = GroupTracker(assoc_dist=60.0, confirm_hits=8,
                                      miss_tol=3, remove_misses=8,
                                      display_hold=2, smooth_w=0.5,
                                      smooth_mode='alphabeta')
-        self._det = RingDetector(self.det_args)
+        self._det = RingDetector(self.det_args)     # 霍夫圆检测器
         self._clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
         self._line_finder = BandLineFinder()
         self._line_sign = -1.0     # 搜环心线上侧；上车朝向不同改此值
         self._yaw = None
+        self._refiner = RingRefiner() if self.refine else None
 
     def _process(self, frame, source_ns, generation):
+        """处理一帧（在工作线程里被基类调用）。顺序：
+        ① 去畸变；② 转灰度、高斯模糊、CLAHE（后面霍夫和精修都用这张图）；
+        ③ 单独算一张 Canny 边缘图（找基准线用）；④ 霍夫找圆并做覆盖率验证；
+        ⑤ 跟踪器确认；⑥ 精修圆心；⑦ 选出三工位；⑧ 找基准线定 yaw；
+        ⑨ 画标注并把结果发布出去。"""
         # 去畸变先行：与独立脚本/物料/转盘路径及标定几何（间距152.1px等）
         # 的前提一致。预计算 map，每帧仅 remap（实测约 +5.4ms）。
         frame = self.und.remap(frame)
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        # GaussianBlur(…)：3x3 的高斯模糊，先把噪声抹平，不然霍夫会冒出很多假圆
         blur = cv2.GaussianBlur(gray, (self.blur_k, self.blur_k), 1.0)
         blur = self._clahe.apply(blur)
         # 线检测边缘图按码垛原配方（5x5 高斯 + Canny 30/100）单独计算，
         # 与 CLAHE 后的霍夫输入解耦，保证移植行为一致。
+        # Canny 是边缘检测：30、100 是双阈值，只有和强边缘相连的弱边缘才保留
         edges = cv2.Canny(cv2.GaussianBlur(gray, (5, 5), 0), 30, 100)
+        # 霍夫找圆 + 覆盖率验证。groups 是同心分好的环组，每组一个字典
+        # {'cx','cy','r_inner','r_outer','members'}
         raw, verified, groups, region, t_hough, t_verify = \
             self._det.detect(gray, blur)
+        # 跟踪器：把这一帧的组和前几帧的对上号，累计命中够 8 帧才算确认
         confirmed, candidates = self._tracker.update(groups)
+        # 精修成功的工位圆心换成了合成圆心，下面的三工位判断、基准线、
+        # 坐标发送和显示用的都是这份副本。
+        refined = 0
+        if self._refiner is not None:
+            confirmed, refined = self._refiner.refine_tracks(blur, confirmed)
+        # 从确认的组里挑出最像“三个工位”的一组。
+        #   expected_spacing=152.1  相邻工位的距离（像素，对应场地 150mm）
+        #   spacing_gate=False      不按这个距离硬卡，只用来打分
+        #   min_span_ratio=0.35     三个工位首尾跨度至少要占画面宽度的 35%
         triple, relation, rest = select_three(
             confirmed, gray.shape[1], expected_spacing=152.1,
             spacing_gate=False, min_span_ratio=0.35)
@@ -447,13 +594,15 @@ class RingModeWorker(ModeWorker):
         yaw_out = None
         line_source = 'none'
         if triple is not None:
+            # 找到三工位：relation = (左间距, 右间距, 共线度, 三环连线角度)
             sites = []
             for i, t in enumerate(triple, start=1):
                 t = dict(t)
                 t['id'] = i
                 sites.append({'x': t['cx'], 'y': t['cy'], 'id': i})
+                # 每组只画最外环（精修成功时圆心是合成圆心）
                 cv2.circle(canvas, (int(t['cx']), int(t['cy'])),
-                           int(t['r_inner']), (0, 255, 0), 2)
+                           int(t['r_outer']), (0, 255, 0), 2)
                 cv2.drawMarker(canvas, (int(t['cx']), int(t['cy'])),
                                (255, 255, 0), cv2.MARKER_CROSS, 12, 2)
                 cv2.putText(canvas, f'ID{i}', (int(t['cx']) - 12,
@@ -462,22 +611,29 @@ class RingModeWorker(ModeWorker):
             # 基准线定 yaw：offset=半实测间距（75mm），线角优先，
             # 失线回退三环基线角（不断流）。
             cx, cy = triple[1]['cx'], triple[1]['cy']
+            # 在中间那个工位的上方多远找线：两个间距的平均值的一半（=75mm）
             offset = (relation[0] + relation[1]) / 4.0
             diameter = 2.0 * triple[1]['r_outer']
+            # prior 是上一帧的 yaw，告诉找线器大概该找什么方向的线
             prior = self._yaw if self._yaw is not None else relation[3]
             line = self._line_finder.find(edges, cx, cy, offset, diameter,
                                           prior, self._line_sign)
             if line is not None:
+                # line = (…, 线的角度, 线的两个端点)
                 yaw_raw, line_source = line[1], 'line'
                 cv2.line(canvas, *line[2], (255, 0, 255), 2)
             else:
                 yaw_raw, line_source = relation[3], 'baseline'
+            # yaw 平滑：和上一帧差超过 15° 直接采信新值（小车转弯时跟得上），
+            # 否则按 YAW_EMA_W 的比例慢慢跟上
             if self._yaw is None or abs(yaw_raw - self._yaw) > 15:
                 self._yaw = yaw_raw
             else:
                 self._yaw += self.YAW_EMA_W * (yaw_raw - self._yaw)
             yaw_out = self._yaw
         else:
+            # 没凑够三组：有确认的组但不足三个是 PARTIAL，一个都没有是 NONE。
+            # 这时窗口上只显示 RING PARTIAL / RING NONE，不画圆。
             self._line_finder.clear_seed()   # 丢失清种子，防过时种子拉偏
             # PARTIAL/NONE：发已确认组的未知编号观测（协议允许 0=未知）；
             # yaw 维持原行为——latest_yaw=None，由编码器按 ≥2 点坐标现算。
@@ -494,6 +650,7 @@ class RingModeWorker(ModeWorker):
         self._publish(generation, latest_sites=sites,
                       latest_time=time.monotonic(), latest_source_ns=source_ns,
                       latest_yaw=yaw_out, latest_line_source=line_source,
+                      latest_refined=refined,
                       latest_canvas=canvas, last_error='')
 
 
@@ -501,20 +658,35 @@ class RingModeWorker(ModeWorker):
 # SerialLink：串口自愈线程（RX 模式命令；TX 由 send() 调用，锁保护）
 # ---------------------------------------------------------------------------
 class SerialLink(threading.Thread):
+    """串口线程：负责和 STM32 之间收发数据。
+
+    收（RX）：这个线程自己每 20 毫秒轮询一次串口，收到 0x10 模式命令就通过
+    回调交给 ModeManager 去切模式。
+    发（TX）：发送线程等各处调 send()，内部有锁，不会两个线程同时写。
+    自愈：串口打不开、读写出错都不结束线程，只是关掉下次重开——所以视觉
+    照常运行，只是暂时收发不了；没插串口线程序也不会崩。
+    要调参看哪里：轮询间隔在 run()（0.02 秒）；端口和波特率是命令行参数
+    （--serial、--baudrate，默认 /dev/ttyS1、115200）。"""
+
     def __init__(self, port, baudrate, on_mode):
+        """port：串口设备（默认 /dev/ttyS1）；baudrate：波特率（115200）；
+        on_mode：收到合法的模式命令后调用的回调，参数是模式字符串，例如
+        'ring'、'material_track 2'。"""
         super().__init__(daemon=True, name='serial-link')
         self.port, self.baudrate = port, baudrate
         self.on_mode = on_mode              # 回调 mode_command 字符串
         self._lock = threading.Lock()
         self._stop_evt = threading.Event()
-        self._handle = None
+        self._handle = None                 # 当前的串口句柄，None 表示没打开
         self._parser = FrameParser()
         self._last_open_error = ''
-        self.tx_count = 0
+        self.tx_count = 0                   # 一共发出去多少帧（统计用）
         self._last_rx_err = ''
         self._last_rx_err_t = 0.0
 
     def run(self):
+        """线程主体：每 20 毫秒轮询一次。出任何异常都不退出线程（只打印，
+        同一条错误信息 5 秒内不重复打印）。"""
         while not self._stop_evt.is_set():
             # 异常自愈：接收/模式切换链路上的未知异常只跳过本拍——
             # RX 线程退出 = 永久失聪（TX 照常，症状隐蔽且切模式自救
@@ -531,6 +703,8 @@ class SerialLink(threading.Thread):
             time.sleep(0.02)
 
     def _open(self):
+        """打开串口（已经开着、或没装 pyserial，就什么都不做）。打不开只
+        警告一次，下次轮询再试。timeout=0 表示读写都不等待。"""
         if self._handle is not None or serial is None:
             return
         try:
@@ -544,6 +718,7 @@ class SerialLink(threading.Thread):
                 self._last_open_error = str(exc)
 
     def _close(self):
+        """关掉串口，并清空解析缓冲（半截的帧不要留到下次）。"""
         if self._handle is not None:
             try:
                 self._handle.close()
@@ -553,11 +728,16 @@ class SerialLink(threading.Thread):
         self._parser = FrameParser()
 
     def _poll(self):
+        """收一次：把读到的字节喂给 FrameParser，解出 0x10 模式命令就交给
+        on_mode 回调去切模式；如果是物料追踪命令，再回一帧 0x18 应答。
+        读失败就关掉串口，等下次轮询重开。"""
         try:
             with self._lock:
                 self._open()
                 if self._handle is None:
                     return
+                # 缓冲区里攒了多少字节就全读出来；一个都没有也读 1 个字节
+                # （不等待），好让下面的异常处理能发现串口断了
                 waiting = self._handle.in_waiting
                 data = self._handle.read(waiting or 1)
         except (serial.SerialException, OSError) as exc:
@@ -571,6 +751,7 @@ class SerialLink(threading.Thread):
         # 半帧整体丢弃（实测分片 80ms 指令蒸发、RDK 保持 raw），且
         # 违背"解析容忍噪声/拆包/粘包"的协议契约。
         for command, payload in self._parser.feed(data):
+            # 现在只认 0x10 这一种命令；别的命令号和非法载荷都直接丢
             if command != COMMAND:
                 continue
             decoded = decode_mode(payload)
@@ -582,6 +763,8 @@ class SerialLink(threading.Thread):
                 self.send(encode_material_track_ack(decoded[1]))
 
     def send(self, frame):
+        """发一帧给 STM32（发送线程和这里都会调，靠 _lock 排队）。返回是否
+        完整写出；没打开、或写失败就关掉串口，下次自动重开。"""
         with self._lock:
             self._open()
             if self._handle is None:
@@ -599,6 +782,7 @@ class SerialLink(threading.Thread):
                 return False
 
     def stop(self):
+        """程序退出时调用：停线程并关串口。"""
         self._stop_evt.set()
         self.join(timeout=1.0)
         self._close()
@@ -611,20 +795,34 @@ class SerialLink(threading.Thread):
 # 未移植：_material_seed（Lab 前景粗种子，全局霍夫+精修路径可独立工作）。
 # ---------------------------------------------------------------------------
 class TurntableWorker(ModeWorker):
-    """转盘模式只负责去畸变和发布，算法实例与物料模式相互独立。"""
+    """转盘模式的工作线程：只做去畸变和发布，检测算法全在
+    turntable_detector.py 的 TurntableDetector 里（参数也在那边）。
+
+    窗口上：绿色圆 = 检测到的转盘外圆，红色十字 = 圆心，画面上方一行
+    TURNTABLE STABLE / ACQUIRING（后面跟圆心和离盘高度）；主程序加的标题
+    MODE=turntable 后面的 STABLE / ACQUIRING / SEARCHING 是稳定 / 刚检出还
+    不稳 / 没检出。"""
     def __init__(self, und, blur_k=5):
+        """und：去畸变器。（blur_k 这个参数保留着，但本类没有用到。）"""
         super().__init__('turntable-worker')
         self.und = und
         self._clear_output()
         self._start_worker()
 
     def _clear_output(self):
+        """清空输出。输出字段 latest 是一个字典：
+        detected 是否检出；center_u、center_v 外圆的圆心；radius_px 半径
+        （像素）；stable 是否已经稳定；confidence 置信度 0~1；
+        tracking_mode 搜索状态。"""
         super()._clear_output()
         self.latest = {'detected': False, 'center_u': None, 'center_v': None,
                        'radius_px': None, 'stable': False,
                        'confidence': 0.0, 'tracking_mode': 'search'}
 
     def _reset_state(self):
+        """进入转盘模式时新建检测器。
+        _hold：单帧检测失败时，允许沿用上一帧结果的帧数。1 表示只沿用 1 帧
+        （转盘静止时偶尔丢一帧，画面不会闪）；连续失败就如实报“没检出”。"""
         # 半径窗由相机高度带推导（r = f×150/Z），不写死像素
         self._detector = TurntableDetector(focal_px=focal_px_of(self.und))
         # 单帧检测失败保持额度：静止盘上 33ms 陈旧输出无影响，
@@ -634,8 +832,11 @@ class TurntableWorker(ModeWorker):
         self._last_canvas = None
 
     def _process(self, frame, source_ns, generation):
+        """处理一帧：去畸变后交给检测器。best 是检测结果（没检出是 None），
+        mode 是搜索状态，canvas 是画好标注的画面。"""
         best, mode, canvas = self._detector.detect(self.und.remap(frame))
         if best is None and self._hold > 0 and self._last_latest is not None:
+            # 这一帧没检出，但还有“沿用额度”：把上一帧的结果原样再发一次
             self._hold -= 1
             self._publish(generation, latest=self._last_latest,
                           latest_canvas=self._last_canvas,
@@ -660,14 +861,26 @@ class TurntableWorker(ModeWorker):
 # 算法与设计决定见 stacked_detector.py / 交接文档 §15。
 # ---------------------------------------------------------------------------
 class StackedModeWorker(ModeWorker):
-    """码垛模式只负责去畸变和发布，算法实例独立。"""
-    def __init__(self, und):
+    """码垛模式的工作线程：只做去畸变和发布，算法全在 stacked_detector.py 的
+    StackedDetector 里（参数也在那边）。
+
+    窗口上：绿色圆 = 中间那个环组的最外环，青色十字 = 中环圆心，两个橙色
+    十字 = 推算出的左右工位，品红线 = 找到的上下基准线。"""
+    def __init__(self, und, refine=True):
+        """und：去畸变器；refine：是否开启圆环组精修（命令行 --no-refine 关闭）。"""
         super().__init__('stacked-worker')
         self.und = und
+        self.refine = refine
         self._clear_output()
         self._start_worker()
 
     def _clear_output(self):
+        """清空输出。输出字段 latest 是一个字典：
+        detected 是否检出中环；state 'tracking' 或 'search'；
+        middle_center_px 中环圆心 {'x','y'}；station_yaw_deg 工位 yaw（度）；
+        side_centers_inferred 推算出的左右工位；refined_count /
+        confirmed_count 精修成功的组数 / 确认的组数（标题里的 ref）；
+        failure_reason 没检出时的原因。"""
         super()._clear_output()
         self.latest = {'detected': False, 'stable': False, 'state': 'WAITING',
                        'middle_center_px': None, 'station_yaw_deg': None,
@@ -675,9 +888,11 @@ class StackedModeWorker(ModeWorker):
                        'tracking_mode': 'search'}
 
     def _reset_state(self):
-        self._detector = StackedDetector()
+        """进入码垛模式时新建检测器。"""
+        self._detector = StackedDetector(refine=self.refine)
 
     def _process(self, frame, source_ns, generation):
+        """处理一帧：去畸变后交给检测器，结果原样发布。"""
         result, canvas = self._detector.process(self.und.remap(frame))
         latest = dict(result)
         latest.setdefault('tracking_mode', result.get('state', 'search'))
@@ -694,7 +909,10 @@ LEGACY_TAIL = 0x77
 
 
 def legacy_center_frame(center):
-    """转盘旧版中心帧（视觉→STM32）：66 01 <x:int16大端> <y:int16大端> 77。"""
+    """转盘旧版中心帧（视觉→STM32）：66 01 <x:int16大端> <y:int16大端> 77。
+
+    这是转盘模式专用的老格式，不走上面的 AA 55 协议。">hh"：两个带符号的
+    16 位数、大端（高位字节在前），x、y 各占 2 个字节。"""
     x, y = center
     payload = struct.pack(">hh", int(x), int(y))
     return bytes((LEGACY_HEAD, LEGACY_CMD_CENTER)) + payload + \
@@ -702,14 +920,33 @@ def legacy_center_frame(center):
 
 
 class VisionPublisher(threading.Thread):
-    """ring 30Hz 0x13 / turntable 10Hz旧帧 / track 停稳期间10Hz持续上报
-    STATE/COLOR/REGION / stacked 10Hz 0x14。"""
+    """发送线程：按各模式自己的节奏，把 worker 的结果打包成帧发往串口。
+
+    各模式的发送规则（细节见各个 _publish_ 开头的方法）：
+      ring            30Hz 发 0x13。同一个结果只发一次，等下一个新结果；
+                      结果超过 0.3 秒没更新就发空帧，告诉下位机“现在没有”
+      turntable       10Hz，检出时发旧版 66 01 x y 77 帧，没检出不发
+      stacked         10Hz，每周期发一帧 0x14，没检出发空帧
+      material_track  转盘停稳期间 10Hz 发 0x11，没停稳不发
+      qr              扫到一次发一次 0x19，--qr-repeat 可额外重发几次
+    raw、material_all 只出画面，不发。
+    线程每 33 毫秒转一圈（按最快的 ring 算），别的模式各自记“下次该发的
+    时刻”，把自己降到 10Hz。
+    任何一拍出异常都只跳过这一拍，线程不退出——线程一退出那个模式就永远
+    不发了，切模式也救不回来。
+
+    要调参看哪里：各模式的发送周期是 __init__ 里的 *_period；圆环结果的
+    过期时间（0.3 秒）写在 _publish_ring 里。"""
 
     def __init__(self, serial_link, workers, mode_manager):
+        """serial_link：SerialLink；用 --no-serial 启动时是 None，表示不发。
+        workers：所有模式的 worker 组成的字典；mode_manager：ModeManager，
+        用它知道现在是什么模式。"""
         super().__init__(daemon=True, name='vision-publisher')
         self.link = serial_link
         self.workers = workers
         self.manager = mode_manager
+        # 发送周期（秒）：圆环 30Hz，其余 10Hz
         self.ring_period = 1.0 / 30.0
         self.turntable_period = 1.0 / 10.0
         self.stacked_period = 1.0 / 10.0
@@ -749,6 +986,7 @@ class VisionPublisher(threading.Thread):
         self._latest_time = None
         self._pending = False
         self._last_source_ns = 0
+        # 记下切换时刻：比它还早的结果一律不要
         self._mode_since = time.monotonic()
         self._mode_since_ns = time.monotonic_ns()
         self._tt_reported = False
@@ -758,6 +996,7 @@ class VisionPublisher(threading.Thread):
         self._qr_sent_count = 0
 
     def run(self):
+        """线程主体：每圈读一次当前模式，调用对应的 _publish_*。"""
         while not self._stop_evt.is_set():
             loop_start = time.monotonic()
             # 切换与发送互斥，避免已切到物料/raw后仍发送一次旧模式结果。
@@ -785,17 +1024,26 @@ class VisionPublisher(threading.Thread):
                 (time.monotonic() - loop_start)))
 
     def _publish_ring(self):
+        """圆环模式的发送（每圈都调，约 30Hz）。
+
+        ① 从圆环 worker 取最新结果；
+        ② 四道检查全过才收下：带着采集时刻、不晚于现在、离现在不超过
+           0.3 秒、不早于这次切进圆环模式的时刻、比上次收的结果新；
+        ③ 清洗站点：越界的、坐标取整后重复的丢掉，最多留 3 个，然后打包；
+        ④ 发送规则：手里的结果超过 0.3 秒没更新 → 发空帧；有还没发过的
+           新结果 → 发它。同一个结果只发一次。
+        每 5 秒打印一行 [RING TX] source_age_p95：结果从采集到发出的延迟。"""
         # 从 worker 取最新结果（校验：过期/乱序/早于切换时刻拒收）
         with self.workers['ring'].lock:
             sites = list(self.workers['ring'].latest_sites)
             source_ns = self.workers['ring'].latest_source_ns
             yaw = self.workers['ring'].latest_yaw
         now_ns = int(time.monotonic() * 1e9)
-        valid = (type(source_ns) is int and source_ns > 0 and
-                 source_ns <= now_ns and
-                 now_ns - source_ns <= 300_000_000 and
-                 source_ns >= self._mode_since * 1e9 - 1e6 and
-                 source_ns > self._last_source_ns)
+        valid = (type(source_ns) is int and source_ns > 0 and      # 有采集时刻
+                 source_ns <= now_ns and                           # 不来自“未来”
+                 now_ns - source_ns <= 300_000_000 and             # 不超过 0.3 秒
+                 source_ns >= self._mode_since * 1e9 - 1e6 and     # 不早于切换进来的时刻
+                 source_ns > self._last_source_ns)                 # 比上次的要新
         if valid:
             # yaw：worker 发布值（FULL=线角/基线角 EMA）优先，PARTIAL 为
             # None 时编码器按站点坐标现算（原行为）。
@@ -820,6 +1068,8 @@ class VisionPublisher(threading.Thread):
             self._latest_time = time.monotonic()
             self._last_source_ns = source_ns
             self._pending = True
+        # 发送规则：手里的结果超过 0.3 秒没更新 → 发空帧（下位机据此知道
+        # “现在没有”，不会拿旧坐标去用）；有还没发过的新结果 → 发它。
         fresh = (self._latest_time is not None and
                  time.monotonic() - self._latest_time <= 0.3)
         if not fresh:
@@ -829,6 +1079,8 @@ class VisionPublisher(threading.Thread):
             self._tx_ages.append((time.monotonic() - self._latest_time) *
                                  1000.0)
             self._pending = False
+        # 每 5 秒统计一次“从有新结果到发出去”的延迟（95% 分位），用来观察
+        # 处理跟不跟得上。这个数一直很大说明每帧处理太慢
         now = time.monotonic()
         if now - self._stats_time >= 5.0:
             ages = sorted(self._tx_ages)
@@ -840,6 +1092,9 @@ class VisionPublisher(threading.Thread):
             self._stats_time = now
 
     def _publish_turntable(self):
+        """转盘模式的发送：10Hz（还没到下一次发送时刻就直接返回）。检出时
+        发一帧旧格式的圆心，没检出不发；第一次发时打印一行 [TURNTABLE TX]。
+        注意这里没有过期保护：相机断流时会一直发最后一次的圆心。"""
         now = time.monotonic()
         if now < self._next_turntable_tx:
             return
@@ -880,6 +1135,13 @@ class VisionPublisher(threading.Thread):
                 not 0 <= time.monotonic_ns() - source <=
                 worker.grasp_params.result_ttl_s * 1e9):
             return
+        # 上面五个条件全满足才发，缺一个就不发（静默）：
+        #   worker 判断转盘已经停稳；
+        #   结果是这次会话算出来的（代次一致，不是切换前剩下的）；
+        #   追踪的颜色就是当前命令里的颜色；
+        #   结果不早于这次切进物料模式的时刻；
+        #   结果足够新（没超过 grasp_params.result_ttl_s）。
+        # 可夹取时 STATE 固定发 5（READY），否则发 worker 算出来的状态码
         state = STATE_READY if result.get('grasp_ready') else \
             int(result.get('state', 0))
         region = int(result.get('region', 0) or 0)
@@ -891,6 +1153,8 @@ class VisionPublisher(threading.Thread):
         扫码事件由 QrScanner 判定：换了码，或同一个码离开画面 >1s 再出现。
         --qr-repeat N 可额外重发 N 次（100ms 间隔）用于联调，默认 0。
         结果不过期（离开 qr 模式时由 stop_mode 清缓存，不会泄漏到别的模式）。
+        scan_id 是扫码器给每次“扫码事件”编的号：号变了就是新的一次，立刻发；
+        号没变就是同一次，只有 qr_repeat 大于 0 时才按 100ms 间隔重发。
         """
         worker = self.workers.get('qr')
         if worker is None:
@@ -923,7 +1187,8 @@ class VisionPublisher(threading.Thread):
                   f'{frame.hex(" ").upper()}')
 
     def _publish_stacked(self):
-        """码垛连续流: 10Hz 每周期发一帧, 未检测发 FLAGS=0 空帧(0x14 草案)。"""
+        """码垛连续流: 10Hz 每周期发一帧, 未检测发 FLAGS=0 空帧(0x14 草案)。
+        和转盘一样没有过期保护。"""
         now = time.monotonic()
         if now < self._next_stacked_tx:
             return
@@ -933,6 +1198,7 @@ class VisionPublisher(threading.Thread):
         self.link.send(encode_stacked_result(result))
 
     def stop(self):
+        """程序退出时调用：停发送线程。"""
         self._stop_evt.set()
         self.join(timeout=1.0)
 
@@ -941,21 +1207,38 @@ class VisionPublisher(threading.Thread):
 # ModeManager：active_mode 状态机（模式切换互不影响的核心）
 # ---------------------------------------------------------------------------
 class ModeManager:
+    """模式管理器：记录“现在是什么模式”（active_mode），并负责切换。
+
+    模式的写法：'raw'、'ring' 这样的普通模式；material_track 要带颜色号，
+    写成 'material_track 2'（数字是 1~6）。
+    切换的入口只有一个：request_mode('模式名')。串口命令和窗口按键都走它。
+    切换时做的事：让旧模式的 worker 停下并清空 → 告诉发送线程“模式变了”
+    → 让新模式的 worker 启动。所以旧模式算到一半的结果不会漏进新模式。
+    没开串口（--no-serial）时照常能切模式，只是不发结果。
+
+    新加一种模式时要在这里登记：模式名（NAME_TO_MODE）、worker 放进
+    workers 字典、窗口按键（handle_key）、串口命令号（MODE_NAMES）。"""
+
     def __init__(self, start_mode, workers, publisher, serial_enabled,
                  track_color=1):
+        """start_mode：启动时的模式（命令行 --start-mode）；workers：所有
+        模式的 worker 组成的字典；publisher：发送线程（可以是 None）；
+        serial_enabled：有没有开串口；track_color：物料追踪默认追的颜色。"""
         self.workers = workers
         self.publisher = publisher
         self.serial_enabled = serial_enabled
         self.track_color = track_color
         self._lock = threading.Lock()
         self.implemented = set(workers.keys())
-        self.qr_preview = False
+        self.qr_preview = False        # 是否在用窗口预览扫码相机（按 j）
         self.active_mode = self._normalize(start_mode)
         self._activate(self.active_mode)
         print(f'[mode] 初始模式: {self.active_mode}'
               + ('' if serial_enabled else '（串口已禁用，仅视觉）'))
 
     def _normalize(self, mode_str):
+        """把模式字符串整理成标准写法并检查合不合法：material_track 不带
+        颜色号时补上默认颜色。不合法抛 ValueError。"""
         parts = mode_str.split()
         if not parts or parts[0] not in NAME_TO_MODE:
             raise ValueError('unknown mode: ' + mode_str)
@@ -971,6 +1254,9 @@ class ModeManager:
         return parts[0]
 
     def _activate(self, mode_str, preserve_motion=False):
+        """让新模式开始工作：调它 worker 的 start_mode()。material_track 把
+        颜色号传进去；preserve_motion=True 表示同色重发，保留“转盘确认转动
+        过”这个结论，只清后面的证据。"""
         parts = mode_str.split()
         worker = self.workers.get(parts[0])
         if parts[0] == 'material_track':
@@ -982,7 +1268,9 @@ class ModeManager:
             worker.start_mode()
 
     def request_mode(self, mode_str):
-        """串口/键盘共用入口；material_track 命令重臂新周期——同色重发
+        """切模式的唯一入口（串口命令和窗口按键都调它）。
+
+        串口/键盘共用入口；material_track 命令重臂新周期——同色重发
         为软重臂（清低速证据/测速基线/区域选择，保留 motion_confirmed，
         乙路线：盘停后重发 ≈0.4s 重攒证据即可 READY）；换色或从其他模式
         进入为全清重臂（先见运动重新要求）。"""
@@ -994,14 +1282,19 @@ class ModeManager:
                 if base != 'qr' and self.qr_preview:
                     self._set_qr_preview(False)
                 return
+            # 在别的模式里按 j 开着扫码相机预览：切模式前先关掉预览
             if self.qr_preview:
                 self._set_qr_preview(False)
             old = self.active_mode
             old_parts, new_parts = old.split(), mode_str.split()
+            # rearm：物料模式下又收到同一个颜色的追踪命令。这不算换模式，
+            # 只是重新开始一个抓取周期
             rearm = (base == 'material_track'
                      and old_parts[0] == 'material_track'
                      and len(old_parts) == 2
                      and old_parts[1] == new_parts[1])
+            # 顺序不能变：先停旧模式，再改 active_mode，再通知发送线程，
+            # 最后启动新模式
             old_worker = self.workers.get(old.split()[0])
             if old_worker is not None:
                 old_worker.stop_mode()
@@ -1018,6 +1311,8 @@ class ModeManager:
                       f'视觉处理停止，等待后续命令）')
 
     def _set_qr_preview(self, enabled):
+        """开或关扫码相机预览（窗口按 j）。开的时候清掉缓存的画面，免得闪一下
+        旧图。"""
         self.qr_preview = enabled
         worker = self.workers.get('qr')
         if worker is not None:
@@ -1025,15 +1320,18 @@ class ModeManager:
                 worker.latest_canvas = None
 
     def toggle_qr_preview(self):
+        """窗口按 j 调这里：切换扫码相机预览。已经在 qr 模式时不响应。"""
         with self._lock:
             if self.active_mode != 'qr':
                 self._set_qr_preview(not self.qr_preview)
 
     def camera_role(self):
-        """调用方持有模式锁。"""
+        """现在该由哪台相机出图：'qr'（qr 模式，或预览中）或 'main'（识别
+        相机）。调用方持有模式锁。FrameDispatcher 每圈都来问。"""
         return 'qr' if self.active_mode == 'qr' or self.qr_preview else 'main'
 
     def cycle_track_color(self):
+        """窗口按 c 调这里：物料追踪模式下换下一种颜色（1→2→…→6→1）。"""
         # request_mode 自己获取锁，不能在持锁状态下调用。
         with self._lock:
             if not self.active_mode.startswith('material_track '):
@@ -1046,16 +1344,32 @@ class ModeManager:
 # FrameDispatcher：唯一打开、关闭相机的线程；先释放旧相机，再打开新相机。
 # ---------------------------------------------------------------------------
 class FrameDispatcher(threading.Thread):
+    """相机分发线程：整个程序里只有它开关相机、读帧。
+
+    为什么要只有一个线程碰相机：两台相机接在同一条 USB 2.0 总线上，带宽
+    只够一台出图，同时开就报 Not enough bandwidth。所以这里保证任何时刻
+    只有一台相机开着——先关旧的，等它真的关掉了，再开新的。
+    每圈做三件事：问 ModeManager 现在该用哪台相机（camera_role）；相机
+    不对就换；从相机取最新的一帧，投给当前模式的 worker。raw 模式没有
+    worker，帧直接存到 latest_frame 给窗口显示。
+    相机打不开、读不出帧不会报错退出，而是每秒重试。
+    要调参看哪里：重试间隔 1 秒写在 run() 里；分辨率、帧率在 __init__。"""
+
     def __init__(self, manager, device, qr_device, width=640, height=480, fps=30):
+        """manager：ModeManager；device、qr_device：两台相机的名字或节点
+        （cam1、cam2 或 /dev/videoN）；width、height、fps：识别相机想要的
+        分辨率和帧率（扫码相机固定 640x480@30）。"""
         super().__init__(daemon=True, name='frame-dispatcher')
         self.manager = manager
+        # 两台相机各自的（设备, 宽, 高, 帧率）。'main' 是识别相机，'qr' 是扫码相机
         self.specs = {'main': (device, width, height, fps),
                       'qr': (qr_device, IMAGE_W, IMAGE_H, 30)}
         self._stop_evt = threading.Event()
         self.lock = threading.Lock()
-        self.latest_frame = None
+        self.latest_frame = None       # raw 模式下最新的一帧（给窗口显示）
 
     def run(self):
+        """线程主体。cam 是当前的相机，role 是它的角色（'main' 或 'qr'）。"""
         cam = role = retry_role = None
         retry_at = 0.0
         waiting_close = False
@@ -1064,6 +1378,8 @@ class FrameDispatcher(threading.Thread):
             while not self._stop_evt.is_set():
                 with self.manager._lock:
                     wanted = self.manager.camera_role()
+                # 需要的相机和现在开着的不一样：先关旧的。close() 返回 False
+                # 表示还没关利索，等 50 毫秒再看，绝不在这时去开新的
                 if cam is not None and (role != wanted or waiting_close):
                     with self.lock:
                         self.latest_frame = None
@@ -1078,6 +1394,9 @@ class FrameDispatcher(threading.Thread):
                     waiting_close = False
                     retry_at = 0.0
                     continue  # 关闭期间可能又收到了模式命令，重新读取当前目标。
+                # 还没有相机：打开现在需要的那台。打不开就每秒重试一次，
+                # 同一条等待信息 5 秒内只打一次。每次打开前都重新按 USB ID
+                # 解析一次设备节点
                 if cam is None:
                     now = time.monotonic()
                     if retry_role == wanted and now < retry_at:
@@ -1097,11 +1416,13 @@ class FrameDispatcher(threading.Thread):
                     print(f'[camera] {role} 已打开: {device}')
                     continue  # 不给已经切走的模式投递画面。
 
+                # 取相机的最新一帧；没有新帧就等 5 毫秒
                 frame, source_ns = cam.read_sample()
                 if frame is None:
                     self._stop_evt.wait(0.005)
                     continue
                 with self.manager._lock:
+                    # 取帧和投递之间可能又切了模式，这里再确认一次
                     if role != self.manager.camera_role():
                         continue
                     base = self.manager.active_mode.split()[0]
@@ -1110,21 +1431,38 @@ class FrameDispatcher(threading.Thread):
                             self.latest_frame = frame
                         if frame.shape[:2] != self.specs['main'][1:3][::-1]:
                             continue  # 不把分辨率不符的画面用于定位。
+                    # 扫码相机出图时帧给扫码 worker（qr 模式或按 j 预览都一样）；
+                    # 否则给当前模式的 worker。raw 模式没有 worker，只是存上面那帧
                     worker = self.manager.workers.get('qr' if role == 'qr' else base)
                     if worker is not None:
                         worker.submit(frame, source_ns)
         finally:
+            # 程序退出：关相机
             if cam is not None:
                 cam.close()
 
     def stop(self):
+        """程序退出时调用：停分发线程。"""
         self._stop_evt.set()
         self.join(timeout=2.0)
 
 
 # ---------------------------------------------------------------------------
 def display_frame(manager, dispatcher):
-    """取得一致的模式/结果快照；始终在副本上叠字，避免污染工作线程画布。"""
+    """窗口每帧调用一次：取当前模式的画面副本，在上面叠一行标题和一行按键
+    提示，返回叠好字的画面（main 里再把它显示出来）。
+
+    取的是副本：worker 的画布是工作线程自己的，窗口线程不能直接在上面画。
+    标题的含义：
+      圆环  MODE=ring FULL[line] yaw=1.90 ref=3/3
+            FULL / PARTIAL（确认的组不足三个）/ NONE；[line] 表示 yaw 来自
+            基准线、[baseline] 表示来自三环连线；ref 是精修成功的组数
+      码垛  MODE=stacked TRACKING yaw=0.1 ref=3/3（没检出是 SEARCHING）
+      转盘  MODE=turntable STABLE / ACQUIRING / SEARCHING
+      物料  MODE=material_all 状态；追踪时后面跟状态名和目标质心 C=(x,y)
+      扫码  MODE=qr LOCKED / SENT 以及解出的数字
+    标题颜色：绿色 = 正常，橙色 = 等待，红色 = 出错（后面跟 ERROR - see
+    terminal，具体错误看终端）。"""
     with manager._lock:
         mode = manager.active_mode
         base = mode.split()[0]
@@ -1151,6 +1489,7 @@ def display_frame(manager, dispatcher):
                     ring_yaw_out = getattr(worker, 'latest_yaw', None)
                     ring_line_source = getattr(worker, 'latest_line_source',
                                                'none')
+                    ring_refined = getattr(worker, 'latest_refined', 0)
                 else:
                     result = dict(worker.latest)
                 if base == 'material_track' and worker.latest_source_ns:
@@ -1163,6 +1502,7 @@ def display_frame(manager, dispatcher):
     if canvas is None:
         canvas = np.zeros((IMAGE_H, IMAGE_W, 3), np.uint8)
     color = (0, 200, 255)
+    # 下面按模式拼标题文字 info 和标题颜色 color
     if base == 'ring':
         # FULL 显示 worker 发布的 yaw（与 TX 一致，标题带线/基线来源）；
         # PARTIAL 无发布值时按坐标现算（与编码器回退一致）。
@@ -1172,7 +1512,9 @@ def display_frame(manager, dispatcher):
         status = 'FULL' if full else ('PARTIAL' if sites else 'NONE')
         src = f'[{ring_line_source}]' if full else ''
         yaw_txt = f'{yaw:.2f}' if yaw is not None else '--'
-        info = f'MODE=ring {status}{src} yaw={yaw_txt}'
+        # ref=精修成功的工位数/工位数
+        info = (f'MODE=ring {status}{src} yaw={yaw_txt} '
+                f'ref={ring_refined}/{len(sites)}')
         color = (0, 255, 0) if full else color
     elif base == 'turntable':
         status = ('STABLE' if result.get('stable') else
@@ -1197,6 +1539,9 @@ def display_frame(manager, dispatcher):
         if result.get('detected'):
             yaw = result.get('station_yaw_deg')
             info += f' yaw={yaw:.1f}' if yaw is not None else ' yaw=--'
+        # ref=精修成功的组数/确认组数
+        info += (f" ref={result.get('refined_count', 0)}"
+                 f"/{result.get('confirmed_count', 0)}")
         color = (0, 255, 0) if result.get('detected') else color
     elif base == 'qr':
         status = result.get('status', 'WAITING')
@@ -1208,6 +1553,7 @@ def display_frame(manager, dispatcher):
     else:
         info = f'MODE={base} NOT IMPLEMENTED'
     if error:
+        # worker 出过错：标题变红，提醒去看终端
         info += ' ERROR - see terminal'
         color = (0, 0, 255)
     if base in ('turntable', 'stacked'):
@@ -1216,6 +1562,7 @@ def display_frame(manager, dispatcher):
     else:
         title_y, help_y = 24, 50
     draw_debug_label(canvas, info, (8, title_y), color, 0.52)
+    # 按键提示行。各个键的作用见 handle_key、handle_scan_key 和 main 的窗口循环
     help_line = '0:raw 1:ring 2:all 3:track 4:turn 5:stk 6/s:qr j:view c:color q:quit'
     draw_debug_label(canvas, help_line, (8, help_y))
     if stale_material:
@@ -1226,9 +1573,11 @@ def display_frame(manager, dispatcher):
 
 
 def handle_key(key, manager):
-    """返回True表示退出；键盘与串口共用模式切换入口。"""
+    """窗口按键：0~6 切模式，c 换追踪颜色。返回 True 表示用户要退出
+    （按了 q 或 ESC）。"""
     if key in (ord('q'), 27):
         return True
+    # 按键 → 模式名。3 按下去是 material_track，颜色用当前默认的
     key_map = {ord('0'): 'raw', ord('1'): 'ring', ord('2'): 'material_all',
                ord('3'): 'material_track', ord('4'): 'turntable',
                ord('5'): 'stacked', ord('6'): 'qr'}
@@ -1259,6 +1608,17 @@ def handle_scan_key(key, manager, prev_mode):
 
 
 def parse_args():
+    """命令行参数。按用途分四类：
+
+    相机：--device（识别相机）、--qr-device（扫码相机）、--calib（标定文件）、
+          --width / --height / --fps
+    启动：--start-mode（启动后进哪个模式，默认 raw）、--serial / --no-serial
+          （串口设备 / 不用串口）、--baudrate、--display（带调试窗口）
+    各模式的调参：圆环 --blur、--no-refine；扫码 --qr-confirm、--qr-repeat、
+          --qr-zoom；物料 --material-config（阈值文件）、--track-color、
+          --grasp-*（每个夹取参数一个，名字同 GraspParams 的字段，下划线换成
+          横线，例如 --grasp-result-ttl-s）
+    运行 python3 logistics_vision_main.py -h 能列出全部参数和默认值。"""
     p = argparse.ArgumentParser(
         description='单进程多模式视觉主程序（无 ROS2）：圆环/物料/转盘')
     p.add_argument('--device', default='cam1',
@@ -1280,6 +1640,9 @@ def parse_args():
     p.add_argument('--height', type=int, default=480)
     p.add_argument('--fps', type=int, default=30)
     p.add_argument('--blur', type=int, choices=(3, 5, 7), default=3)
+    p.add_argument('--no-refine', action='store_true',
+                   help='关闭圆环组精修（各环各自出圆后合成圆心），圆环和码垛'
+                        '模式都只用霍夫结果；圆环模式每帧省约 36ms')
     p.add_argument('--start-mode', default='raw',
                    choices=('raw', 'ring', 'material_all', 'material_track',
                             'turntable', 'stacked', 'qr'),
@@ -1303,7 +1666,12 @@ def parse_args():
 
 
 def main():
+    """启动流程：① 解析参数，把 kill / Ctrl+C 变成正常退出（这样才能走收尾
+    流程把相机关掉）；② 定霍夫参数；③ 按 USB ID 找两台相机；④ 建去畸变器
+    和各模式的 worker；⑤ 建模式管理器和发送线程；⑥ 需要时建串口线程；
+    ⑦ 启动各线程；⑧ 有 --display 就进窗口循环，没有就挂着等退出信号。"""
     args = parse_args()
+    # 命令行上的 --grasp-* 收集成抓取参数（定义在 material_grasp.py）
     grasp_params = GraspParams(**{name: getattr(args, 'grasp_' + name)
                                   for name in vars(GraspParams())})
     # SIGTERM/SIGINT 转 SystemExit：所有线程为 daemon，主线程退出即收尾
@@ -1311,6 +1679,14 @@ def main():
     signal.signal(signal.SIGTERM, lambda s, f: sys.exit(0))
     signal.signal(signal.SIGINT, lambda s, f: sys.exit(0))
 
+    # 圆环模式（码垛模式另有一份数值相同的）用的霍夫参数。每个参数的含义和
+    # 调整方向见 ring_hough_standalone.py 的 RingDetector.__init__，速查：
+    #   param2  票数阈值 60：检不到圆 → 调小；假圆多 → 调大
+    #   param1  Canny 高阈值 210：环线很淡、检不到 → 调小
+    #   min_r / max_r  圆的半径范围 20~60 像素：相机高度变了要改
+    #   min_dist  60：同一组同心环里只留得票最高的一个圆（所以另加了精修）
+    #   coverage  覆盖率门槛 0.7：有边缘的扇区要占七成才算真圆
+    #   scale 1.0 不缩放；roi False 不锁局部区域
     det_args = argparse.Namespace(
         scale=1.0, roi=False, roi_full_scan_interval=15,
         min_dist=60.0, min_r=20, max_r=60, dp=1.0,
@@ -1323,13 +1699,16 @@ def main():
     print(f'[camera] 扫码相机 {args.qr_device} -> {qr_path}（{qr_desc}）')
 
     und = Undistorter(args.calib, (args.width, args.height))
-    ring_worker = RingModeWorker(und, det_args, blur_k=args.blur)
+    ring_worker = RingModeWorker(und, det_args, blur_k=args.blur,
+                                 refine=not args.no_refine)
     turntable_worker = TurntableWorker(und)
-    stacked_worker = StackedModeWorker(und)
+    stacked_worker = StackedModeWorker(und, refine=not args.no_refine)
     qr_worker = QrScanner(confirm=args.qr_confirm, zoom=args.qr_zoom)
     qr_worker.start()
     # ModeManager 与 VisionPublisher 互相引用：先建 Manager（publisher 占位），
     # 再建 Publisher 并回填——request_mode 只在两者就绪后才可能被调用
+    # 每种模式一个 worker，键名就是模式名。material_all 和 material_track
+    # 用同一个类，后者多带 track=True 和抓取参数
     workers = {'ring': ring_worker, 'turntable': turntable_worker,
                'stacked': stacked_worker, 'qr': qr_worker,
                'material_all': MaterialModeWorker(und, args.material_config),
@@ -1350,6 +1729,7 @@ def main():
 
     serial_link = None
     if not args.no_serial:
+        # 串口线程收到模式命令 → 通过这个回调交给模式管理器去切模式
         serial_link = SerialLink(args.serial, args.baudrate,
                                  on_mode=lambda s: manager.request_mode(s))
         publisher.link = serial_link
@@ -1371,6 +1751,7 @@ def main():
             cv2.namedWindow('Logistics Vision Main', cv2.WINDOW_AUTOSIZE)
             scan_prev = None
             while True:
+                # 每圈：等 30 毫秒看有没有按键 → 处理按键 → 刷新一次画面
                 key = cv2.waitKey(30) & 0xFF
                 if key == ord('j'):
                     manager.toggle_qr_preview()
@@ -1382,6 +1763,8 @@ def main():
         else:
             threading.Event().wait()    # 无窗口：阻塞至 SIGTERM/SIGINT
     finally:
+        # 收尾顺序：先停分发线程（它会关相机）和发送、串口线程，再关各模式
+        # 的 worker，最后关窗口
         dispatcher.stop()
         publisher.stop()
         if serial_link is not None:

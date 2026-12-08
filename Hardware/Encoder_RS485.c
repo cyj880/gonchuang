@@ -9,8 +9,8 @@
   * @file    Encoder_RS485.c
   * @brief   RS-485 绝对值编码器(欧艾迪 OID-R3806D-17S1S)驱动 —— Modbus-RTU 主站
   ******************************************************************************
-  * 硬件: USART2(PD5=TX / PD6=RX, AF7, 115200-8N1) + RS485收发模块(MAX485)
-  *       模块 DI<-PD5, RO->PD6, DE+RE短接->PA4(方向控制: 高=发送, 低=接收)
+  * 硬件: USART2(PA2=TX / PA3=RX, AF7, 115200-8N1) + RS485收发模块(MAX485)
+  *       模块 DI<-PA2, RO->PA3, DE+RE短接->PI5(方向控制: 高=发送, 低=接收)
   *       模块 A/B -> 编码器 白(485A)/绿(485B), 仅接里程计1(站号1)
   *
   * 协议(欧艾迪手册V3.09, 标准Modbus-RTU):
@@ -23,9 +23,9 @@
   ******************************************************************************
   */
 
-/* 方向控制脚: DE/RE短接 -> PA4(高=发送, 低=接收) */
-#define RS485_DIR_PORT    GPIOA
-#define RS485_DIR_PIN     GPIO_Pin_4
+/* 方向控制脚: DE/RE短接 -> PI5(高=发送, 低=接收) */
+#define RS485_DIR_PORT    GPIOI
+#define RS485_DIR_PIN     GPIO_Pin_5
 
 /* USART2中断负责发送、TC切换收发方向、缓存接收；任务只组帧和解析。
    避免任务切换拉长请求字节间隔或错过应答；所有等待有上限，不改写SysTick。 */
@@ -44,7 +44,7 @@ static TickType_t rs485_recover_tick;
 static void rs485_dir(uint8_t tx_on);
 
 /* 在失败当刻保存寄存器和引脚配置，区分无字节与接收/IRQ被关闭。
-   bit0 UE、1 RE、2 RXNEIE、3 NVIC使能、4 PD6=AF、5 PD6=AF7、6 PA4=输出。 */
+   bit0 UE、1 RE、2 RXNEIE、3 NVIC使能、4 PA3=AF、5 PA3=AF7、6 PI5=输出。 */
 static void rs485_capture_hw(void)
 {
     uint32_t cr1 = USART2->CR1;
@@ -53,10 +53,10 @@ static void rs485_capture_hw(void)
         ((cr1 & USART_CR1_RE) ? 2u : 0u) |
         ((cr1 & USART_CR1_RXNEIE) ? 4u : 0u) |
         ((NVIC->ISER[(uint32_t)USART2_IRQn >> 5] & (1u << ((uint32_t)USART2_IRQn & 31u))) ? 8u : 0u) |
-        ((((GPIOD->MODER >> 12) & 3u) == 2u) ? 16u : 0u) |
-        ((((GPIOD->AFR[0] >> 24) & 15u) == 7u) ? 32u : 0u) |
-        ((((GPIOA->MODER >> 8) & 3u) == 1u) ? 64u : 0u));
-    rs485_diag.direction_tx = (GPIOA->ODR & GPIO_Pin_4) ? 1u : 0u;
+        ((((GPIOA->MODER >> 6) & 3u) == 2u) ? 16u : 0u) |
+        ((((GPIOA->AFR[0] >> 12) & 15u) == 7u) ? 32u : 0u) |
+        ((((GPIOI->MODER >> 10) & 3u) == 1u) ? 64u : 0u));
+    rs485_diag.direction_tx = (GPIOI->ODR & GPIO_Pin_5) ? 1u : 0u;
 }
 
 void USART2_IRQHandler(void)
@@ -366,29 +366,29 @@ void Encoder_RS485_Init(void)
     NVIC_InitTypeDef irq;
 
     RCC_APB1PeriphClockCmd(RCC_APB1Periph_USART2, ENABLE);
-    RCC_AHB1PeriphClockCmd(RCC_AHB1Periph_GPIOD | RCC_AHB1Periph_GPIOA, ENABLE);
+    RCC_AHB1PeriphClockCmd(RCC_AHB1Periph_GPIOA | RCC_AHB1Periph_GPIOI, ENABLE);
 
-    /*PD5=TX(复用推挽), PD6=RX(上拉输入), AF7*/
-    GPIO_PinAFConfig(GPIOD, GPIO_PinSource5, GPIO_AF_USART2);
-    GPIO_PinAFConfig(GPIOD, GPIO_PinSource6, GPIO_AF_USART2);
-    GPIO_InitStructure.GPIO_Pin   = GPIO_Pin_5;
+    /*PA2=TX(复用推挽), PA3=RX(上拉输入), AF7*/
+    GPIO_PinAFConfig(GPIOA, GPIO_PinSource2, GPIO_AF_USART2);
+    GPIO_PinAFConfig(GPIOA, GPIO_PinSource3, GPIO_AF_USART2);
+    GPIO_InitStructure.GPIO_Pin   = GPIO_Pin_2;
     GPIO_InitStructure.GPIO_Mode  = GPIO_Mode_AF;
     GPIO_InitStructure.GPIO_OType = GPIO_OType_PP;
     GPIO_InitStructure.GPIO_Speed = GPIO_Speed_50MHz;
     GPIO_InitStructure.GPIO_PuPd  = GPIO_PuPd_NOPULL;
-    GPIO_Init(GPIOD, &GPIO_InitStructure);
-    GPIO_InitStructure.GPIO_Pin   = GPIO_Pin_6;
+    GPIO_Init(GPIOA, &GPIO_InitStructure);
+    GPIO_InitStructure.GPIO_Pin   = GPIO_Pin_3;
     GPIO_InitStructure.GPIO_PuPd  = GPIO_PuPd_UP;
-    GPIO_Init(GPIOD, &GPIO_InitStructure);
+    GPIO_Init(GPIOA, &GPIO_InitStructure);
 
-    /*PA4: RS485方向控制(DE/RE), 复位后默认低=接收*/
-    GPIO_InitStructure.GPIO_Pin   = GPIO_Pin_4;
+    /*PI5: RS485方向控制(DE/RE), 复位后默认低=接收*/
+    GPIO_InitStructure.GPIO_Pin   = GPIO_Pin_5;
     GPIO_InitStructure.GPIO_Mode  = GPIO_Mode_OUT;
     GPIO_InitStructure.GPIO_OType = GPIO_OType_PP;
     GPIO_InitStructure.GPIO_Speed = GPIO_Speed_50MHz;
     GPIO_InitStructure.GPIO_PuPd  = GPIO_PuPd_NOPULL;
-    GPIO_Init(GPIOA, &GPIO_InitStructure);
-    GPIO_ResetBits(GPIOA, GPIO_Pin_4);
+    GPIO_Init(GPIOI, &GPIO_InitStructure);
+    GPIO_ResetBits(GPIOI, GPIO_Pin_5);
 
     /*USART2: 115200-8-N-1, 收发(编码器设备端也须配置为115200)*/
     USART_InitStructure.USART_BaudRate            = 115200;

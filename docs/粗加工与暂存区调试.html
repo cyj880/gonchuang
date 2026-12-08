@@ -15,7 +15,7 @@
 <main>
 <section class="card">
 <h2 style="margin-top:0;font-size:19px">连接与启动</h2>
-<div class="row"><select id="baud" aria-label="串口波特率"><option>115200</option></select><button id="connect">连接串口</button><button id="disconnect" disabled>断开</button><span id="connection">未连接</span></div>
+<div class="row"><select id="baud" aria-label="串口波特率"><option>115200</option></select><select id="serialMode" aria-label="连接方式"><option value="auto" selected>自动</option><option value="usb">WebUSB(手机)</option><option value="serial">Web Serial(电脑)</option></select><button id="connect">连接串口</button><button id="disconnect" disabled>断开</button><span id="connection">未连接</span></div>
 <label for="lightPct">灯光目标亮度：<span id="lightValue">60</span>%</label>
 <input type="range" id="lightPct" value="60" min="0" max="100" step="1" style="padding:0">
 <div class="row"><button id="lightApply" disabled>设置灯光亮度</button><button id="lightOff" disabled>关闭灯光</button></div>
@@ -23,26 +23,27 @@
 <label for="task">任务码</label><input id="task" value="156+123+516+231" maxlength="15" autocomplete="off" spellcheck="false">
 <small>启动时先注入此任务码，收到车端确认后再启动本站流程。</small>
 <label for="batch">调试站点</label><select id="batch"><option value="1">第一轮粗加工区</option><option value="2">第二轮粗加工区</option><option value="3">第一轮暂存区</option><option value="4">第二轮暂存区（码垛）</option></select>
-<label for="runMode">执行范围</label><select id="runMode"><option value="full">视觉校准 → 自动取放</option><option value="mechanism">仅机构取放（跳过视觉）</option></select>
+<label for="runMode">执行范围</label><select id="runMode"><option value="full">RDK 视觉校准 → 自动取放</option><option value="mechanism">仅机构取放（跳过视觉）</option></select>
+<small>烧录新版固件后，本站两种调试模式都无需陀螺仪。视觉模式请把车摆到 RDK 能看到目标的位置；仅机构模式需手动对准圆环。</small>
 <p id="order" class="note"></p>
 <div class="row"><button id="start" class="primary" disabled>一键启动本站</button><button id="abort" class="stop" disabled>立即中止 06</button></div>
 <div id="status" class="status" role="status">连接UART7对应串口后即可启动。电脑用 Chrome/Edge（Web Serial），手机用 Chrome（自动走 WebUSB）。</div>
-<p class="note">main.c的IMU_Select：0=HWT101（当前选择，TX接PG9、共地，上位机已设100Hz，STM32只接收，等HWT:READY）；1=轮趣（TX接PG9，原921600，等LQ :READY）。共地、仅接所选一款，修改后重新编译上电。网页串口仍为UART7 115200。本站独立调试完成后保持停车；重新开始前先点“立即中止”解除本页运行锁。车载屏可查看流程与 no next 具体原因。</p>
+<p class="note">网页串口为 UART7 115200。视觉模式的 XY 和偏角均来自 RDK；启动前网页会先设置实测有效的 Yaw 方向（OP2 FF：正视觉Yaw负旋转），收到确认后再启动本站。本站独立调试完成后保持停车；重新开始前先点“立即中止”解除本页运行锁。车载屏可查看流程与 no next 具体原因。</p>
 </section>
 <section class="card">
 <h2 style="margin-top:0;font-size:19px">本次执行流程</h2>
 <p id="summary" class="note"></p>
 <ol>
 <li id="visionFlow"></li>
-<li>完整模式校准完成后，当前航向重标为粗加工270°或暂存0°；退出视觉，停车100ms，建立四轮位置保持。仅机构模式直接从位置保持开始。</li>
-<li>按任务码顺序使用A/B/C槽（30°/150°/270°，舵机不等待）。首块同步带1540、夹爪轴到本站收臂位（粗加工115、暂存138脉冲）、丝杆21500取料；87.5°夹紧，固定等400ms。</li>
-<li>丝杆先抬至15000（第二轮暂存为1000），再下发同步带与RM到目标环，随后丝杆单独下放；按现有站点超时和到位规则衔接。下放时提前转270°舵机到下一物料原槽，不等反馈。</li>
-<li>放置目标如下表；下放等待结束后稳定100ms，夹爪30°直接张开、驻留100ms。前两块先回取料高度，再收同步带/RM并取下一块。</li>
+<li>视觉校准完成后退出视觉，停车100ms，建立四轮位置保持。仅机构模式直接从位置保持开始。</li>
+<li>按任务码顺序使用A/B/C槽（30°/150°/270°）。启动时转到A槽。首块取料时夹爪先到45°，同步带1340、7号电机80、丝杆24000去取料位。三轴各最多等1秒，夹爪舵机不等；随后99.5°夹紧，固定等<span id="closeDwell"></span>ms，再抬丝杆。</li>
+<li>丝杆先抬升。第一轮暂存到10000，最多等1200ms。第二轮暂存到1000，粗加工到14000，均最多等600ms。收到到位反馈或等满后，再下发同步带与RM到目标环。随后丝杆单独下放，下放同拍把270°舵机转到下一物料原槽（第三块不转，不等反馈）。</li>
+<li>放置目标如下表；下放等待结束后稳定100ms，夹爪35°直接张开、驻留100ms。前两块先回取料高度，再同时下发同步带1340、7号电机80脉冲并取下一块。</li>
 <li id="finishFlow"></li>
 <li>运行中可调灯光；06中止机构及底盘，保持夹爪和灯光亮度。进度与到位/超时故障请查看车载屏，网页只确认指令被接受，不将ACK视为动作完成。</li>
 </ol>
 <table><thead><tr><th>圆环</th><th>同步带</th><th>夹爪轴（脉冲）</th><th>丝杆</th></tr></thead><tbody id="targets"></tbody></table>
-<p class="note">无需上传路线，不消费路线缓存。仅本页完整模式会把当前朝向作为本站名义航向，不会额外原地转弯。第二轮暂存须预先摆好第一轮物料；同色环优先保留，不同色按扫码顺序分配剩余环(小环号优先)，码垛高度32000。首个有效视觉结果未到时，每500ms重发本站模式；超时放行不代表机械实际到位。</p>
+<p class="note">无需上传路线，不消费路线缓存。视觉模式只在站内根据 RDK 结果微调底盘，取放完成后停车。第二轮暂存须预先摆好第一轮物料；同色环优先保留，不同色按扫码顺序分配剩余环(小环号优先)，码垛高度33000。首个有效视觉结果未到时，每500ms重发本站模式；超时放行不代表机械实际到位。</p>
 </section>
 <section class="card wide"><div class="row" style="margin-top:0"><b>串口记录</b><button id="clear">清空</button><button id="copy">复制启动帧</button></div><small id="frames"></small><pre id="log" aria-live="polite">等待连接…</pre></section>
 </main>
@@ -57,9 +58,9 @@ function status(text){$('status').textContent=text}
 function controls(){const live=!!port&&reading;$('start').disabled=!live||busy||running;$('connect').disabled=!!port||busy;$('disconnect').disabled=!live;$('abort').disabled=!live;$('lightApply').disabled=!live||busy;$('lightOff').disabled=!live||busy;$('task').disabled=busy||running;$('batch').disabled=busy||running;$('runMode').disabled=busy||running}
 function taskBytes(){const text=$('task').value.trim();if(!/^[1-6]{3}\+[1-6]{3}\+[1-6]{3}\+[1-6]{3}$/.test(text))throw Error('任务码须为四组三位1～6的数字，用加号分隔');const groups=text.split('+');if([0,2].some(i=>new Set(groups[i]).size!==3)||[1,3].some(i=>[...groups[i]].sort().join('')!=='123'))throw Error('每批三种颜色不能重复，环号必须是1/2/3的排列');if([...groups[2]].some(c=>!groups[0].includes(c)))throw Error('两批应包含相同三种颜色');const digits=groups.join('');return Array.from({length:6},(_,i)=>parseInt(digits.slice(i*2,i*2+2),16))}
 function selectedCommand(){return frame($('runMode').value==='full'?0x22:0x1C,[Number($('batch').value)])}
-function preview(){try{taskBytes();const groups=$('task').value.trim().split('+'),selection=Number($('batch').value),batch=selection===2||selection===4?2:1,storage=selection>=3,stack=selection===4,full=$('runMode').value==='full';const colors=groups[batch===1?0:2].split('');const rings=stack?colors.map(c=>groups[1][groups[0].indexOf(c)]):groups[batch===1?1:3].split('');$('order').textContent=colors.map((c,i)=>['A槽30°','B槽150°','C槽270°'][i]+'：'+names[c]+' → 圆环'+rings[i]).join('；');$('summary').textContent=(storage?'暂存区':'粗加工区')+' · 第'+batch+'轮 · '+(full?'视觉校准后自动取放':'仅机构取放，不发送视觉模式')+' · 完成后停车';$('visionFlow').textContent=full?'启动时将当前朝向记为'+(storage?'0':'270')+'°；同阶段下发夹爪轴1257脉冲、同步带7100、夹爪25°张开，丝杆保持当前位置。立即启动'+(stack?'RDK码垛模式5，按单中心XY及视觉Yaw校准。':'RDK三环模式1，依次执行平均XY→视觉Yaw→平均XY校准，中心(320,240)±3像素，Yaw±0.5°。'):'仅机构模式跳过机构伸出和视觉校准，确认车已对准圆环后再启动。';$('finishFlow').textContent=storage?'暂存区：第三块张开固定100ms后，丝杆先单独回12500，固定等1秒，再同时下发同步带1540、夹爪轴119脉冲、270°舵机A槽30°。同步带最多500ms、夹爪轴需确认到位，舵机不等；完成后停车，不取回、不加载路线。':'粗加工区：第三块放完后丝杆回25000，按保存的扫码顺序从原目标环取回。同步带/RM先对环（带最多700ms、夹爪轴需确认到位），丝杆再下放56750并同拍转原槽（丝杆最多1800ms、舵机不等）；87.5°夹紧后丝杆抬14500（最多600ms），同步带1540与夹爪轴99脉冲收回（同步带最多500ms，夹爪轴需确认到位），丝杆20000（最多600ms），30°松开固定100ms放入原A/B/C槽，再丝杆14000（最多500ms）。第三块取回后停车，不加载路线。';$('targets').innerHTML=[[5390,2024],[7200,1204],[8945,2090]].map((v,i)=>'<tr><td>'+(i+1)+'</td><td>'+v[0]+'</td><td>'+v[1]+'</td><td>'+(stack?32000:56750)+'</td></tr>').join('');$('frames').textContent='启动：'+hex(selectedCommand())+'  |  中止：'+hex(frame(6))}catch(e){$('order').textContent=e.message}}
+function preview(){try{taskBytes();const groups=$('task').value.trim().split('+'),selection=Number($('batch').value),batch=selection===2||selection===4?2:1,storage=selection>=3,stack=selection===4,full=$('runMode').value==='full';const colors=groups[batch===1?0:2].split('');const rings=stack?colors.map(c=>groups[1][groups[0].indexOf(c)]):groups[batch===1?1:3].split('');$('order').textContent=colors.map((c,i)=>['A槽30°','B槽150°','C槽270°'][i]+'：'+names[c]+' → 圆环'+rings[i]).join('；');$('summary').textContent=(storage?'暂存区':'粗加工区')+' · 第'+batch+'轮 · '+(full?'视觉校准后自动取放':'仅机构取放，不发送视觉模式')+' · 完成后停车';$('closeDwell').textContent=650;$('visionFlow').textContent=full?'启动时同阶段下发夹爪轴1257脉冲、同步带7100、夹爪30°张开，转盘将第1块所在的A槽（30°）转到取料位，'+(storage?'丝杆保持当前位置。':'丝杆到1000脉冲。')+'不等转盘，立即启动'+(stack?'RDK码垛模式5，按单中心XY及视觉Yaw校准。':'RDK三环模式1，依次执行平均XY→视觉Yaw→平均XY校准，中心(320,240)±3像素，Yaw±0.3°，连续15个新结果确认。'):'仅机构模式跳过机构伸出和视觉校准，确认车已对准圆环后再启动。';$('finishFlow').textContent=storage?'暂存区：第三块张开固定100ms后，丝杆先单独回12500，固定等1秒，再同时下发同步带1540、夹爪轴119脉冲、270°舵机A槽30°。同步带最多500ms、夹爪轴需确认到位，舵机不等；完成后停车，不取回、不加载路线。':'粗加工区：第三块放完后丝杆回25000，按保存的扫码顺序从原目标环取回。同步带和7号轴先对环（同步带最多700ms、7号轴最多1秒），丝杆再下放57750，夹爪同拍先到88°，首块同拍转回A槽（只等丝杆，最多800ms）；99.5°夹紧并固定等300ms后丝杆抬14500（ACC 254，最多900ms），同步带1340与7号电机80脉冲同时移到车载槽上方（两轴各最多1.2秒），再让丝杆到21700（最多500ms），35°松开固定100ms放入原A/B/C槽，再抬丝杆到14000（最多500ms）。第1、2块抬升等待结束后立即转到下一块的原槽，不等转盘；第三块取回后停车，不加载路线。';$('targets').innerHTML=[[5375,2410],[7100,1540],[8810,2515]].map((v,i)=>'<tr><td>'+(i+1)+'</td><td>'+v[0]+'</td><td>'+v[1]+'</td><td>'+(stack?33000:59000)+'</td></tr>').join('');$('frames').textContent='启动：'+hex(selectedCommand())+'  |  中止：'+hex(frame(6))}catch(e){$('order').textContent=e.message}}
 function cancelPending(error){if(pending){const p=pending;pending=null;clearTimeout(p.timer);p.reject(error)}}
-function feed(bytes){rx.push(...bytes);while(rx.length){if(rx[0]!==170){rx.shift();continue}if(rx.length<2)return;if(rx[1]!==85){rx.shift();continue}if(rx.length<3)return;const lengths={6:6,0x1B:12,0x1C:7,0x22:7,0x1F:7};const length=lengths[rx[2]];if(!length){rx.shift();continue}if(rx.length<length)return;const f=rx.slice(0,length);const sum=f.slice(2,-3).reduce((a,b)=>a+b,0)&255;if(f[length-2]!==13||f[length-1]!==10||f[length-3]!==sum){rx.shift();continue}rx.splice(0,length);log('RX '+hex(f));if(pending&&hex(pending.frame)===hex(f)){const p=pending;pending=null;clearTimeout(p.timer);p.resolve()}}}
+function feed(bytes){rx.push(...bytes);while(rx.length){if(rx[0]!==170){rx.shift();continue}if(rx.length<2)return;if(rx[1]!==85){rx.shift();continue}if(rx.length<3)return;const lengths={6:6,0x15:8,0x1B:12,0x1C:7,0x22:7,0x1F:7};const length=lengths[rx[2]];if(!length){rx.shift();continue}if(rx.length<length)return;const f=rx.slice(0,length);const sum=f.slice(2,-3).reduce((a,b)=>a+b,0)&255;if(f[length-2]!==13||f[length-1]!==10||f[length-3]!==sum){rx.shift();continue}rx.splice(0,length);log('RX '+hex(f));if(pending&&hex(pending.frame)===hex(f)){const p=pending;pending=null;clearTimeout(p.timer);p.resolve()}}}
 function write(bytes){const selected=port;const job=txChain.catch(()=>{}).then(async()=>{if(!selected||selected!==port||!reading)throw Error('串口已断开');const w=selected.writable.getWriter();try{await w.write(new Uint8Array(bytes));log('TX '+hex(bytes))}finally{w.releaseLock()}});txChain=job;return job}
 async function command(bytes){if(pending)throw Error('上一条指令尚未确认');let waiter;const ack=new Promise((resolve,reject)=>{waiter={frame:bytes,resolve,reject,timer:setTimeout(()=>{if(pending===waiter){pending=null;reject(Error('3秒内未收到车端确认，请看车载屏；本页不会自动重发启动指令'))}},3000)};pending=waiter});const sent=write(bytes).catch(e=>{cancelPending(e);throw e});await Promise.all([sent,ack])}
 async function readLoop(selected){try{reader=selected.readable.getReader();while(reading&&port===selected){const result=await reader.read();if(result.done)break;feed(result.value)}}catch(e){log('接收结束：'+e.message)}finally{if(reader){reader.releaseLock();reader=null}reading=false;cancelPending(Error('串口断开'));if(port===selected){try{await txChain}catch(e){}try{await selected.close()}catch(e){}port=null;$('connection').textContent='已断开';controls()}}}
@@ -195,7 +196,7 @@ function usbWrapPort(dev){
             let r;
             try{r=await dev.read();}
             catch(e){if(cancelled) return {value:undefined,done:true}; throw e;}
-            if(r.data&&r.data.byteLength) return {value:r.data,done:false};
+            if(r.data&&r.data.byteLength){const data=r.data;const value=data instanceof Uint8Array?data:new Uint8Array(data.buffer,data.byteOffset,data.byteLength);return {value,done:false};}
           }
         },
         cancel:async()=>{cancelled=true;},
@@ -232,23 +233,25 @@ function usbErrText(e){
   if(e&&e.name==='NoUsb') return e.message;
   return s;
 }
-async function openAnyPort(baud){
-  if(navigator.serial){
+async function openAnyPort(baud,mode){
+  if(mode==='auto') mode=/Android|Mobile/i.test(navigator.userAgent)?'usb':(navigator.serial?'serial':'usb');
+  if(mode==='serial'){
+    if(!navigator.serial) throw Error('当前浏览器不支持 Web Serial；手机请选择 WebUSB。');
     const p=await navigator.serial.requestPort();
     await p.open({baudRate:baud,dataBits:8,stopBits:1,parity:'none',flowControl:'none'});
     return p;
   }
-  if(navigator.usb&&navigator.usb.requestDevice) return usbOpen(baud);
-  throw Error('当前浏览器不支持网页串口：请用 Chrome / Edge 打开本页');
+  if(mode==='usb') return usbOpen(baud);
+  throw Error('未知连接方式，请选择自动、WebUSB 或 Web Serial');
 }
 if(navigator.usb) navigator.usb.addEventListener('disconnect',e=>{
   if(!usbDev||e.device!==usbDev) return;
   usbDev=null;
   if(port){ port=null; reading=false; cancelPending(Error('USB 设备已拔出')); $('connection').textContent='已断开'; controls(); status('USB 设备已拔出，连接已断开。'); }
 });
-$('connect').onclick=async()=>{if(port||busy)return;busy=true;controls();try{const baud=Number($('baud').value);const selected=await openAnyPort(baud);port=selected;reading=true;rx=[];running=false;$('connection').textContent='已连接 @'+baud;status('已连接，可以选择站点并启动。');readLoop(selected)}catch(e){status(usbErrText(e))}finally{busy=false;controls()}};
+$('connect').onclick=async()=>{if(port||busy)return;busy=true;controls();try{const baud=Number($('baud').value);const selected=await openAnyPort(baud,$('serialMode').value);port=selected;reading=true;rx=[];running=false;$('connection').textContent='已连接 @'+baud+(selected.kind==='usb'?' · WebUSB':' · Web Serial');status('已连接，可以选择站点并启动。');readLoop(selected)}catch(e){status(usbErrText(e))}finally{busy=false;controls()}};
 $('disconnect').onclick=async()=>{epoch++;reading=false;cancelPending(Error('主动断开'));if(reader)try{await reader.cancel()}catch(e){}status('已断开；断开串口不会自动停止车端动作。');controls()};
-$('start').onclick=async()=>{if(busy||running)return;let digits;try{digits=taskBytes()}catch(e){status(e.message);return}busy=true;const token=++epoch;controls();try{status('正在注入任务码…');await command(frame(0x1B,digits));if(token!==epoch)return;const bytes=selectedCommand();status('正在启动所选站点…');running=true;await command(bytes);if(token!==epoch)return;status('车端已确认启动：'+$('batch').selectedOptions[0].text+'，'+($('runMode').value==='full'?'先视觉校准再自动取放。':'直接执行机构取放。')+'完成后停车，进度请看车载屏；重新启动前先点中止。')}catch(e){if(token===epoch)status(e.message)}finally{busy=false;controls()}};
+$('start').onclick=async()=>{if(busy||running)return;let digits;try{digits=taskBytes()}catch(e){status(e.message);return}busy=true;const token=++epoch;controls();try{status('正在注入任务码…');await command(frame(0x1B,digits));if(token!==epoch)return;if($('runMode').value==='full'){status('正在设置 RDK Yaw 校准方向…');await command(frame(0x15,[0x02,0xFF]));if(token!==epoch)return}const bytes=selectedCommand();status('正在启动所选站点…');running=true;await command(bytes);if(token!==epoch)return;status('车端已确认启动：'+$('batch').selectedOptions[0].text+'，'+($('runMode').value==='full'?'先视觉校准再自动取放。':'直接执行机构取放。')+'完成后停车，进度请看车载屏；重新启动前先点中止。')}catch(e){if(token===epoch)status(e.message)}finally{busy=false;controls()}};
 $('abort').onclick=async()=>{epoch++;cancelPending(Error('已中止'));busy=true;controls();try{await command(frame(6));running=false;status('车端已确认中止，机构停止，夹爪保持当前角度。')}catch(e){status(e.message)}finally{busy=false;controls()}};
 $('clear').onclick=()=>{$('log').textContent=''};
 $('copy').onclick=async()=>{try{await navigator.clipboard.writeText(hex(selectedCommand()));status('已复制启动帧')}catch(e){status('启动帧已显示在串口记录上方，可手动复制')}};
@@ -258,7 +261,7 @@ $('lightApply').onclick=()=>setLight(Number($('lightPct').value));
 $('lightOff').onclick=()=>{$('lightPct').value='0';$('lightValue').textContent='0';return setLight(0)};
 $('task').oninput=preview;$('batch').onchange=preview;$('runMode').onchange=preview;preview();controls();
 </script>
-<p class="note">第二轮暂存：第二轮暂存先为全部同色物料保留第一批对应环；无同色底座的物料按第二批扫码顺序分配到尚未被第二批占用的环，环号从小到大。每环仍放一件第二批物料，统一沿用码垛高度32000，槽位/物料顺序不变。不同色不再因缺底座映射而停车；非法颜色、重复颜色及无效/重复底座环号仍报错。例634+312+452+123对应第二轮暂存环2→1→3；实际执行以车端任务码为准。</p>
+<p class="note">第二轮暂存：第二轮暂存先为全部同色物料保留第一批对应环；无同色底座的物料按第二批扫码顺序分配到尚未被第二批占用的环，环号从小到大。每环仍放一件第二批物料，统一沿用码垛高度33000，槽位/物料顺序不变。不同色不再因缺底座映射而停车；非法颜色、重复颜色及无效/重复底座环号仍报错。例634+312+452+123对应第二轮暂存环2→1→3；实际执行以车端任务码为准。</p>
 <p class="note">当前RM收臂参数：原料区RM搬运收臂及第三块最终收尾均为10°；两轮粗加工RM取料位、放料后返回位和取回收臂位均为15°；两轮暂存仍18°。路线与共用独立调试入口一致，同步带/丝杆/夹爪及等待逻辑保持。</p>
 </body>
 </html>

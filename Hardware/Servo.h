@@ -1,7 +1,7 @@
 #ifndef __SERVO_H
 #define __SERVO_H
 
-/* 180°舵机: PA1 = TIM5_CH2, 脉宽500~2500us */
+/* 180°舵机: PD12 = TIM4_CH1, 脉宽500~2500us */
 void Servo_Init(void);
 void Servo_SetAngle(float Angle);      /* 0~180°, 须在 Servo_Init() 后调用 */
 
@@ -11,7 +11,7 @@ void Servo_SetAngle(float Angle);      /* 0~180°, 须在 Servo_Init() 后调用
 #define SERVO270_SLOT_A_DEG  30.0f
 #define SERVO270_SLOT_B_DEG 150.0f
 #define SERVO270_SLOT_C_DEG 270.0f
-void Servo270_Init(void);              /* 须在 Servo_Init() 后调用(共用其时基) */
+void Servo270_Init(void);
 void Servo270_SetAngle(float Angle);   /* 0~270° */
 
 #endif

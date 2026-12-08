@@ -1,0 +1,157 @@
+{
+  "format_version": 1,
+  "color_space": "OpenCV_HSV",
+  "colors": [
+    {
+      "color_id": 1,
+      "name": "red",
+      "display_bgr": [
+        0,
+        0,
+        255
+      ],
+      "ranges": [
+        {
+          "lower": [
+            0,
+            150,
+            90
+          ],
+          "upper": [
+            8,
+            255,
+            255
+          ]
+        },
+        {
+          "lower": [
+            172,
+            150,
+            90
+          ],
+          "upper": [
+            179,
+            255,
+            255
+          ]
+        }
+      ]
+    },
+    {
+      "color_id": 2,
+      "name": "yellow",
+      "display_bgr": [
+        0,
+        255,
+        255
+      ],
+      "ranges": [
+        {
+          "lower": [
+            22,
+            170,
+            125
+          ],
+          "upper": [
+            32,
+            255,
+            182
+          ]
+        }
+      ]
+    },
+    {
+      "color_id": 3,
+      "name": "blue",
+      "display_bgr": [
+        255,
+        0,
+        0
+      ],
+      "ranges": [
+        {
+          "lower": [
+            108,
+            153,
+            61
+          ],
+          "upper": [
+            119,
+            255,
+            124
+          ]
+        }
+      ]
+    },
+    {
+      "color_id": 4,
+      "name": "green",
+      "display_bgr": [
+        0,
+        255,
+        0
+      ],
+      "ranges": [
+        {
+          "lower": [
+            79,
+            108,
+            56
+          ],
+          "upper": [
+            92,
+            214,
+            129
+          ]
+        }
+      ]
+    },
+    {
+      "color_id": 5,
+      "name": "black",
+      "display_bgr": [
+        80,
+        80,
+        80
+      ],
+      "ranges": [
+        {
+          "lower": [
+            0,
+            0,
+            0
+          ],
+          "upper": [
+            179,
+            130,
+            60
+          ]
+        }
+      ]
+    },
+    {
+      "color_id": 6,
+      "name": "light_blue",
+      "display_bgr": [
+        255,
+        255,
+        0
+      ],
+      "ranges": [
+        {
+          "lower": [
+            97,
+            122,
+            89
+          ],
+          "upper": [
+            108,
+            190,
+            163
+          ]
+        }
+      ]
+    }
+  ],
+  "saved_at_utc": "2026-12-05T05:07:36.569261+00:00"
+}

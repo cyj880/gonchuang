@@ -157,6 +157,9 @@ void cmd_last(ZbeeCmd *c, uint8_t *cnt);         /* LCD 只读最后命令 */
 void cmd_tx_ack(const ZbeeCmd *c);               /* 按原命令字+载荷回应答帧(任务上下文) */
 uint8_t route_station_role(uint8_t pos);         /* 查位置1..4的站点身份编号(1原料/2暂存/3粗加工/4扫码, 默认布局1..4) */
 uint8_t route_debug_take(uint8_t batch);          /*1/2单批；3原子检查并锁定两批*/
+/* 内置默认路线(2026-12-05)：仅PI7一键启动在take前调用。上位机未发来路线且两批空闲时装入
+   默认路线并返回1；已收到上位机路线/站点布局已改变则返回0，必须用上位机路线。 */
+uint8_t route_default_fallback(void);
 uint8_t route_upload_processing(void); /*最后一帧保存/ACK正在收尾，启动事件可短暂等待*/
 uint8_t route_debug_custom(uint8_t batch);
 uint16_t route_debug_start_heading(uint8_t batch);

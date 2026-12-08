@@ -170,6 +170,11 @@
             <option>9600</option><option>19200</option><option>38400</option>
             <option>57600</option><option selected>115200</option><option>230400</option>
           </select>
+          <select id="serialMode" title="连接方式">
+            <option value="auto" selected>自动</option>
+            <option value="usb">WebUSB(手机)</option>
+            <option value="serial">Web Serial(电脑)</option>
+          </select>
           <button class="btn primary" id="btnSerial">🔌 连接串口</button>
           <button class="btn" id="btnSerialOff">断开</button>
         </div>
@@ -186,7 +191,7 @@
           <button class="btn mini" id="btnClearLog">清空</button>
         </div>
         <div class="log" id="log"><div class="sys">[系统] 串口日志就绪。ZigBee 模块请经 USB 转 TTL 接入电脑（手机加 OTG 线同样可用）。</div></div>
-        <div class="hint">电脑 Chrome / Edge 走 Web Serial；手机 Chrome 自动走 WebUSB。收发协议确定后在此扩展。</div>
+        <div class="hint">自动模式：电脑 Chrome / Edge 走 Web Serial，Android 手机走 WebUSB。手机需用 Chrome 通过 HTTPS 或 localhost 打开并开启 OTG；若自动模式未弹出 USB 设备列表，请手动选择“WebUSB(手机)”。</div>
       </section>
       <div class="param"><label class="name" for="missionMode">比赛流程</label><select id="missionMode" style="flex:1"><option value="default">常规两批</option><option value="custom">自定义任务</option></select></div>
       <div id="missionEditor" hidden>
@@ -2313,7 +2318,12 @@ function usbWrapPort(dev){
             let r;
             try{r=await dev.read();}
             catch(e){if(cancelled) return {value:undefined,done:true}; throw e;}
-            if(r.data&&r.data.byteLength) return {value:r.data,done:false};
+            if(r.data&&r.data.byteLength){
+              /* WebUSB transferIn 返回 DataView；统一转成 Uint8Array 供逐字节解析和 TextDecoder 使用。 */
+              const data=r.data;
+              const value=data instanceof Uint8Array?data:new Uint8Array(data.buffer,data.byteOffset,data.byteLength);
+              return {value,done:false};
+            }
           }
         },
         cancel:async()=>{cancelled=true;},
@@ -2375,25 +2385,35 @@ function setSerialStat(text,ok){
   $('footSerial').textContent = '串口：'+text;
 }
 async function serialConnect(){
+  if(serial.port&&serial.keepReading){ logLine('sys','[系统] 串口已连接，请勿重复连接。'); return; }
   if(!navigator.serial&&!navigator.usb){ logLine('sys','[系统] 当前浏览器不支持网页串口，请使用 Chrome / Edge 打开本页。'); return; }
+  let usbTry=false;
   try{
     const baud=+$('baud').value;
+    let mode=$('serialMode').value;
+    /* 与帧生成器一致：手机优先 WebUSB；电脑优先 Web Serial，也可手动覆盖。 */
+    if(mode==='auto') mode=/Android|Mobile/i.test(navigator.userAgent)?'usb':(navigator.serial?'serial':'usb');
     let port;
-    if(navigator.serial){
+    if(mode==='usb'){
+      usbTry=true;
+      port=await usbOpen(baud);
+    }else{
+      if(!navigator.serial) throw {name:'NoSerial',message:'当前浏览器不支持 Web Serial；手机请选择 WebUSB。'};
       port=await navigator.serial.requestPort();
       await port.open({baudRate:baud, dataBits:8, stopBits:1, parity:'none', flowControl:'none'});
-    }else{
-      port=await usbOpen(baud);   // 手机 Chrome：WebUSB 串口桥
     }
     serial.port=port; serial.keepReading=true;
     const info=port.getInfo?port.getInfo():{};
     const idStr=(info.usbVendorId?` USB ${info.usbVendorId.toString(16).padStart(4,'0')}:${(info.usbProductId||0).toString(16).padStart(4,'0')}`:(usbName?' WebUSB '+usbName:''));
     setSerialStat(`已连接 @ ${baud}bps${idStr}`,true);
-    logLine('sys',`[系统] 串口已打开，波特率 ${baud}。`);
+    logLine('sys',`[系统] 串口已打开，波特率 ${baud}${mode==='usb'?'（WebUSB）':'（Web Serial）'}。`);
     readLoop(port);
   }catch(err){
-    if(err.name==='NotFoundError') logLine('sys','[系统] 未选择端口。');
-    else logLine('sys',`[系统] 连接失败：${usbErrText(err)}`);
+    serial.keepReading=false; serial.port=null;
+    if(usbTry) await usbClose();
+    setSerialStat('未连接');
+    if(err.name==='NotFoundError') logLine('sys','[系统] 未选择端口或 USB 设备。');
+    else logLine('sys',`[系统] 连接失败：${usbTry?usbErrText(err):(err.message||err)}`);
   }
 }
 async function readLoop(port){
