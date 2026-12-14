@@ -17,6 +17,7 @@ typedef struct {
 	__IO CanTxMsg CAN_TxMsg;
 
 	__IO bool rxFrameFlag;
+	__IO uint8_t wheelSpeedOption[4]; /* addresses 1..4: 0 unknown, 1 RPM, 2 0.1 RPM */
 }CAN_t;
 
 uint8_t can_SendCmd(__IO uint8_t *cmd, uint8_t len);

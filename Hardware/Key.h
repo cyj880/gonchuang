@@ -6,9 +6,11 @@
 #define KEY1_GPIO_Port	GPIOB			//A板用户按键接在PB2（手册1.7节）
 #define KEY1_Pin		GPIO_Pin_2
 
-/* 一键启动按键: 外接模块(5V上拉, 按下低电平/释放高电平), 信号接PI7(FT引脚, 5V安全) */
-#define KEY2_GPIO_Port	GPIOI
-#define KEY2_Pin		GPIO_Pin_7
+/* 一键启动按键: 外接模块(5V上拉, 按下低电平/释放高电平), 信号接PH11(2026-12-10由PI7改)
+   PH11在F427IIH6为FT(5V容忍); 该脚复用功能TIM5_CH2, 本工程TIM5只用CH1(PA0)驱动270°舵机,
+   同端口PH6已用于蜂鸣器TIM12, PH11空闲。 */
+#define KEY2_GPIO_Port	GPIOH
+#define KEY2_Pin		GPIO_Pin_11
 
 typedef struct
 {

@@ -15,7 +15,7 @@ void Key_Init(KeyHandle_TypeDef *Handle)
 {
 	GPIO_InitTypeDef GPIO_InitStructure;
 
-	/*按句柄端口使能对应GPIO时钟(2026-11-14支持多端口: PB2板载键/PI7外接启动键)*/
+	/*按句柄端口使能对应GPIO时钟(2026-11-14支持多端口: PB2板载键/PH11外接启动键)*/
 	switch ((uint32_t)Handle->GPIO_Port)
 	{
 	case GPIOA_BASE: RCC_AHB1PeriphClockCmd(RCC_AHB1Periph_GPIOA, ENABLE); break;
@@ -23,6 +23,7 @@ void Key_Init(KeyHandle_TypeDef *Handle)
 	case GPIOC_BASE: RCC_AHB1PeriphClockCmd(RCC_AHB1Periph_GPIOC, ENABLE); break;
 	case GPIOE_BASE: RCC_AHB1PeriphClockCmd(RCC_AHB1Periph_GPIOE, ENABLE); break;
 	case GPIOF_BASE: RCC_AHB1PeriphClockCmd(RCC_AHB1Periph_GPIOF, ENABLE); break;
+	case GPIOH_BASE: RCC_AHB1PeriphClockCmd(RCC_AHB1Periph_GPIOH, ENABLE); break;
 	case GPIOI_BASE: RCC_AHB1PeriphClockCmd(RCC_AHB1Periph_GPIOI, ENABLE); break;
 	default: break;
 	}

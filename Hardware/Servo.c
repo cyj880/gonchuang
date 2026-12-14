@@ -70,10 +70,12 @@ void Servo_SetAngle(float Angle)
     TIM_SetCompare1(TIM4, (uint16_t)(Angle / 180.0f * 2000.0f + 500.0f));
 }
 
-/* ==================== 270° 舵机（TIM5_CH1, PA0） ====================
- * TIM5 时基为 1MHz，周期 20ms；与 180° 舵机的 TIM4 独立。
- * CH1 输出 0.5~2.5ms 脉宽线性映射 0~270°。
- * 信号脚: PA0 = 蓝色8路PWM排针（丝印TIM2_CH1(PA0)，同一引脚AF2=TIM5_CH1）
+/* ==================== 270° 舵机（TIM4_CH2, PD13） ====================
+ * 2026-12-10: 由 TIM5_CH1(PA0) 改到 TIM4_CH2(PD13)，与 180° 舵机共用 TIM4 的 50Hz 时基
+ * (两路各用各的 CCR，互不影响)；PD12=180°CH1、PD13=270°CH2 相邻同排针区。
+ * PA0/TIM5 现已空闲。
+ * CH2 输出 0.5~2.5ms 脉宽线性映射 0~270°。
+ * 信号脚: PD13(复用AF2=TIM4_CH2)；舵机电源仍从蓝色8路PWM排针"+/G"取(5V@5A)
  * 供电  : 大扭矩舵机建议从蓝色排针"+/G"取电（5V@5A），注意拨码须全OFF
  *         （该电源是拨码可调的4.99~12.24V，拨错挡位会烧5V舵机！）；
  *         或确认电流不超限时从用户自定义接口5V(VCC_5V_U)取电。
@@ -87,27 +89,27 @@ void Servo_SetAngle(float Angle)
   * 函    数：270°舵机初始化
   * 参    数：无
   * 返 回 值：无
-  * 说    明：PA0 = TIM5_CH1（AF2），独立初始化 TIM5
+  * 说    明：PD13 = TIM4_CH2（AF2），与180°舵机共用TIM4时基
   */
 void Servo270_Init(void)
 {
     GPIO_InitTypeDef GPIO_InitStructure;
     TIM_OCInitTypeDef TIM_OCInitStructure;
 
-    RCC_APB1PeriphClockCmd(RCC_APB1Periph_TIM5, ENABLE);
-    RCC_AHB1PeriphClockCmd(RCC_AHB1Periph_GPIOA, ENABLE);
+    RCC_APB1PeriphClockCmd(RCC_APB1Periph_TIM4, ENABLE);
+    RCC_AHB1PeriphClockCmd(RCC_AHB1Periph_GPIOD, ENABLE);
 
-    /*GPIO: PA0 复用推挽，映射到 TIM5_CH1*/
-    GPIO_PinAFConfig(GPIOA, GPIO_PinSource0, GPIO_AF_TIM5);
-    GPIO_InitStructure.GPIO_Pin   = GPIO_Pin_0;
+    /*GPIO: PD13 复用推挽，映射到 TIM4_CH2*/
+    GPIO_PinAFConfig(GPIOD, GPIO_PinSource13, GPIO_AF_TIM4);
+    GPIO_InitStructure.GPIO_Pin   = GPIO_Pin_13;
     GPIO_InitStructure.GPIO_Mode  = GPIO_Mode_AF;
     GPIO_InitStructure.GPIO_OType = GPIO_OType_PP;
     GPIO_InitStructure.GPIO_Speed = GPIO_Speed_50MHz;
     GPIO_InitStructure.GPIO_PuPd  = GPIO_PuPd_NOPULL;
-    GPIO_Init(GPIOA, &GPIO_InitStructure);
-    Servo_TimeBaseInit(TIM5);
+    GPIO_Init(GPIOD, &GPIO_InitStructure);
+    Servo_TimeBaseInit(TIM4);   /* 与180°舵机同参数(PSC=84-1,ARR=19999)，重复设置仅重置CNT，无副作用 */
 
-    /*输出比较通道1：PWM1模式，上电默认60°（≈944us）并保持。*/
+    /*输出比较通道2：PWM1模式，上电默认60°（≈944us）并保持。*/
     TIM_OCStructInit(&TIM_OCInitStructure);
     TIM_OCInitStructure.TIM_OCMode      = TIM_OCMode_PWM1;
     TIM_OCInitStructure.TIM_OCPolarity  = TIM_OCPolarity_High;
@@ -115,8 +117,8 @@ void Servo270_Init(void)
     TIM_OCInitStructure.TIM_Pulse       = (uint16_t)(SERVO270_PULSE_MIN +
                                           (SERVO270_PULSE_MAX - SERVO270_PULSE_MIN) *
                                           (SERVO270_STARTUP_DEG / SERVO270_RANGE));
-    TIM_OC1Init(TIM5, &TIM_OCInitStructure);
-    TIM_Cmd(TIM5, ENABLE);
+    TIM_OC2Init(TIM4, &TIM_OCInitStructure);
+    TIM_Cmd(TIM4, ENABLE);
 }
 
 /**
@@ -142,5 +144,5 @@ void Servo270_SetAngle(float Angle)
 
     if (ccr < (int32_t)SERVO270_PULSE_MIN)  ccr = (int32_t)SERVO270_PULSE_MIN;
     if (ccr > (int32_t)SERVO270_PULSE_MAX)  ccr = (int32_t)SERVO270_PULSE_MAX;
-    TIM_SetCompare1(TIM5, (uint16_t)ccr);
+    TIM_SetCompare2(TIM4, (uint16_t)ccr);
 }

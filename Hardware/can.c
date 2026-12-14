@@ -21,11 +21,26 @@ __IO CAN_t can = {0};
 	*/
 void CAN2_RX0_IRQHandler(void)
 {
+	uint32_t id;
+	uint8_t len, opt;
 	// 接收一包数据
 	CAN_Receive(CAN2, CAN_FIFO0, (CanRxMsg *)(&can.CAN_RxMsg));
 	
 	// 一帧数据接收完成，置位帧标志位
 	can.rxFrameFlag = true;
+	id = can.CAN_RxMsg.ExtId;
+	len = can.CAN_RxMsg.DLC;
+	/* Emm motor options 0x1A. Accept old 8-bit and newer BE16 status replies. */
+	if (can.CAN_RxMsg.IDE == CAN_Id_Extended && can.CAN_RxMsg.RTR == CAN_RTR_Data &&
+	    id >= 0x100u && id <= 0x400u && !(id & 0xFFu) &&
+	    (len == 3u || len == 4u) && can.CAN_RxMsg.Data[0] == 0x1Au &&
+	    can.CAN_RxMsg.Data[len - 1u] == 0x6Bu &&
+	    (len == 3u || can.CAN_RxMsg.Data[1] <= 3u))
+	{
+		opt = can.CAN_RxMsg.Data[len - 2u];
+		if ((opt & 0x4Au) == 0x02u) /* Emm firmware; reserved bits clear (not E2/EE). */
+			can.wheelSpeedOption[(id >> 8) - 1u] = (opt & 0x80u) ? 2u : 1u;
+	}
 	Lift_ZDT_OnCanRx(&can.CAN_RxMsg);
 	Belt_ZDT_OnCanRx(&can.CAN_RxMsg);
 	Arm_ZDT_OnCanRx(&can.CAN_RxMsg);

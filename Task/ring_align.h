@@ -5,10 +5,11 @@
 
 typedef struct
 {
-    int vx, vy, w;
+    int vx, vy, w; /* 单位 0.1 RPM */
 } RingAlignMotion;
 
 void RingAlign_Start(uint32_t now_ms);
+void RingAlign_SetNativeCrawl(uint8_t enabled);
 void RingAlign_StartMode(uint8_t mode, int8_t sign, uint32_t now_ms);
 void RingAlign_Stop(void); /* preserves RAM-only yaw direction */
 void RingAlign_ResetTimeout(uint32_t now_ms); /* 仅首帧通信等待期间刷新超时起点。 */

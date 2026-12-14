@@ -34,7 +34,9 @@ const float g_straight_speed_scale = STRAIGHT_SPEED_SCALE;
    两轮粗加工、两轮暂存及网页1C放料/取回共用；原料区1A/1E抓取角度独立。
    当前角度越大夹得越紧：夹紧力度不足可适当增大，松不开可适当减小松开角度。
    放料到位后先稳定等待800ms，直接到松开角度并等400ms。 */
-#define PLACE_CLAW_CLOSE_DEG   102.0f /* 夹紧输出角：粗加工/暂存放料及取回共用(2026-12-08, 原101.0) */
+   
+#define PLACE_CLAW_CLOSE_DEG   99.0f  /* 夹紧输出角：粗加工/暂存放料及取回共用(2026-12-1
+0, 原102.0) */
 #define PLACE_CLAW_OPEN_DEG    35.0f  /* 松开输出角：粗加工/暂存放料及取回共用，原料区独立 */
 
 /* 导出给motor_task.c使用，只需修改上方两个#define。 */
@@ -43,6 +45,7 @@ const float g_place_claw_open_deg  = PLACE_CLAW_OPEN_DEG;
 
 /* 陀螺仪选择：0=HWT101（当前选择，115200，使用上位机已配置的100Hz）；
    1=轮趣FDILink（921600，保留原模块输出设置）。修改后重新编译并上电生效。
+   
    两款共用USART6/PG9，实际只接所选一款；HWT101仅接TX到PG9，共地，无需模块RX线。
    上电锁存此选择，运行中修改变量不会切换，避免行驶中改变航向基准。 */
 uint8_t IMU_Select = IMU_SOURCE_HWT101;
@@ -160,7 +163,7 @@ int main(void)
     LED_Green_On();         /* 板载绿色指示灯 PF14 常亮 */
     LED_Red_On();           /* 板载红色指示灯 PE11 常亮 */
     Servo_Init();           /* 180°舵机: PD12 (TIM4_CH1) */
-    Servo270_Init();        /* 270°舵机: PA0 (TIM5_CH1, 蓝排针丝印TIM2_CH1) */
+    Servo270_Init();        /* 270°舵机: PD13 (TIM4_CH2, 与180°的PD12相邻; 2026-12-10由PA0改) */
 	LCD_Init();
     board_init();           /* CAN2 初始化：PB12=RX / PB13=TX，1 Mbps；地址1～7共用 */
     UART7_ZigBee_Init(115200); /* 上位机坐标串口：PE7=RX收坐标帧 / PE8=TX回传网页(命令字02帧)，收发双向 */   //ZigBee链路：接收电脑发送的坐标，并回传给网页端显示

@@ -13,8 +13,8 @@
 #define BELT_POS_CENTER_PUL        7050   /* 当前中心标定位 */
 #define BELT_POS_GRAB_PUL          1540   /* 全车取料/收回目标：原1400改为1540 */
 #define BELT_POS_POSITIVE_DIR      0u     /* 正绝对目标的dir字节: 0=CW；非本次运动方向 */
-#define BELT_POS_SPEED_RPM         2200u   /* 电机端转速，RPM(2026-11-16, 2800→2200) */
-#define BELT_POS_ACC               210u   /* 驱动器加速度档位(2026-11-16, 230→210) */
+#define BELT_POS_SPEED_RPM         1800u   /* 电机端转速，RPM(2026-12-15, 2200→1800) */
+#define BELT_POS_ACC               200u   /* 驱动器加速度档位(2026-12-15, 220→200: 同步带降速降加速) */
 
 /* 上电碰撞回零(2026-12-05)：与丝杆共用同一套流程，main.c在调度器启动前调用。
    向坐标减小方向(CCW，即7000→3000的方向)撞机械最逆时针处，完成后把停留位置清零。 */
@@ -22,7 +22,7 @@
 #define BELT_HOME_SPEED_RPM       30u     /* 全行程约半圈，约1秒 */
 #define BELT_HOME_TIMEOUT_MS      10000u
 #define BELT_STALL_SPEED_RPM      10u
-#define BELT_STALL_CURRENT_MA     200u    /* 碰撞检测电流，与丝杆同值(2026-12-05, 250→200: 回零少顶一下)；没到限位就停则调大 */
+#define BELT_STALL_CURRENT_MA     300u    /* 5号同步带回零碰撞电流(2026-12-11, 200→300: 电机7同值; 丝杆仍200)；没到限位就停继续调大 */
 #define BELT_STALL_TIME_MS        40u     /* 碰撞检测时间(2026-12-05, 100→40)；刚启动就误判碰撞则调大 */
 #define BELT_ZERO_TOLERANCE       4u
 void Belt_ZDT_OnCanRx(const volatile CanRxMsg *frame); /* CAN2 RX中断里调用 */

@@ -77,25 +77,20 @@ static uint8_t raw_chassis_held; /* 原料区定位后固定四轮目标；真�
 static uint8_t wheel_cmd_kind;
 static TickType_t wheel_cmd_tick;
 static int wheel_cmd_x, wheel_cmd_y, wheel_cmd_w;
+static uint8_t wheel_rpm_x10_mask; /* indexed by Motor_Addr[] order */
 /* 实车标定(2026-09-25): 本车前/后两组电机安装方向镜像 —— 例程原始 {0,1,0,1} 下
    vy>0(前进)实车表现为左平移。对调 LF/RR 两位得 {1,1,0,0}, 并在 Motor_Move()
    里对 vx 列取反(两处必须配套修改), vx/vy/w 三个轴的方向才与注释约定一致。 */
 static const uint8_t Motor_FwdDir[MOTOR_NUM] = {1, 1, 0, 0};
 
 /**
-  * @brief  速度取绝对值并限幅为 RPM 值
+  * @brief  速度取绝对值、限幅，再按本轮驱动器的速度单位编码
   */
-static uint16_t motor_clamp(int v)
+static uint16_t motor_speed_word(uint8_t wheel, int rpm_x10)
 {
-    if (v < 0)
-    {
-        v = -v;
-    }
-    if (v > MOTOR_MAX_VEL)
-    {
-        v = MOTOR_MAX_VEL;
-    }
-    return (uint16_t)v;
+    int speed = ABS(rpm_x10);
+    if (speed > 10 * MOTOR_MAX_VEL) speed = 10 * MOTOR_MAX_VEL;
+    return (uint16_t)((wheel_rpm_x10_mask & (1u << wheel)) ? speed : (speed + 5) / 10);
 }
 
 /**
@@ -113,7 +108,7 @@ static uint8_t motor_dir(uint8_t idx, int speed)
   * @note   四帧指令全部发出后，若 MOTOR_SYNC_START = 1 再广播同步帧，
   *         四轮同一时刻起步，避免各帧间隔造成的走偏
   */
-void Motor_SetSpeed4(int s1, int s2, int s3, int s4)
+static void motor_set_speed4_x10(int s1, int s2, int s3, int s4)
 {
     int sp[MOTOR_NUM];
     uint8_t i;
@@ -129,7 +124,7 @@ void Motor_SetSpeed4(int s1, int s2, int s3, int s4)
     {
         Emm_V5_Vel_Control(Motor_Addr[i],
                            motor_dir(i, sp[i]),
-                           motor_clamp(sp[i]),
+                           motor_speed_word(i, sp[i]),
                            MOTOR_DEF_ACC,
                            (bool)MOTOR_SYNC_START);
     }
@@ -139,11 +134,41 @@ void Motor_SetSpeed4(int s1, int s2, int s3, int s4)
 #endif
 }
 
+void Motor_SetSpeed4(int s1, int s2, int s3, int s4)
+{
+    motor_set_speed4_x10(10 * s1, 10 * s2, 10 * s3, 10 * s4);
+}
+
+/* readback=1: recheck any wheel not yet confirmed in 0.1 RPM mode. */
+static uint8_t motor_read_speed_options(uint8_t readback)
+{
+    uint8_t i, seen = 0u, scaled = 0u;
+    for (i = 0; i < MOTOR_NUM; i++)
+    {
+        uint8_t index = Motor_Addr[i] - 1u;
+        uint8_t option = can.wheelSpeedOption[index];
+        if (!option || (readback && option != 2u))
+        {
+            can.wheelSpeedOption[index] = 0;
+            Emm_V5_Read_Opt_Param_Sta(Motor_Addr[i]);
+        }
+    }
+    vTaskDelay(pdMS_TO_TICKS(40));
+    for (i = 0; i < MOTOR_NUM; i++)
+    {
+        uint8_t option = can.wheelSpeedOption[Motor_Addr[i] - 1u];
+        if (option) seen |= 1u << i;
+        if (option == 2u) scaled |= 1u << i;
+    }
+    wheel_rpm_x10_mask = scaled;
+    return seen;
+}
+
 /**
   * @brief  麦轮底盘移动（例程矩阵 + 本车 vx 列取反 + w 列实车修正）
-  * @param  vx ：**左右轴**，> 0 左移（RPM）
-  * @param  vy ：**前后轴**，> 0 前进（RPM）
-  * @param  w  ：自转，> 0 逆时针（RPM）
+  * @param  vx ：**左右轴**，> 0 左移（0.1 RPM）
+  * @param  vy ：**前后轴**，> 0 前进（0.1 RPM）
+  * @param  w  ：自转，> 0 逆时针（0.1 RPM）
   * @note   注意轴的命名：v_x 管左右、v_y 管前后（不是常见的 x=前后）。
   *         判断依据是矩阵结构 —— 四行里系数全为 +1 的那一项才是前后轴：
   *           vy 列：+ + + +  → 四轮同速同向 = 前后（麦轮直行）
@@ -152,7 +177,7 @@ void Motor_SetSpeed4(int s1, int s2, int s3, int s4)
   *              与原地旋转脉冲命令 CCW={s,s,-,-} 的正确模式一致；
   *              例程原始 w 列为 - + - +，本车实转方向分组不符，已修正）
   */
-void Motor_Move(int vx, int vy, int w)
+static void motor_move_x10(int vx, int vy, int w)
 {
     /*  例程 yyb_move.c 原始矩阵:
           speed[1] = +v_x + v_y - w;
@@ -163,10 +188,15 @@ void Motor_Move(int vx, int vy, int w)
         1) vx 列整体取反 —— 前后两组电机安装方向镜像（原矩阵下 vy>0 实际左移）；
         2) w 列改为 + + - - —— 实车正确的自转分组是 1&2 同向、3&4 反向
            （与 Motor_FwdDir={1,1,0,0} 标定的脉冲命令 CCW 模式一致）： */
-    Motor_SetSpeed4( -vx + vy + w,
-                      vx + vy + w,
-                      vx + vy - w,
-                     -vx + vy - w);
+    motor_set_speed4_x10(-vx + vy + w,
+                          vx + vy + w,
+                          vx + vy - w,
+                         -vx + vy - w);
+}
+
+void Motor_Move(int vx, int vy, int w)
+{
+    motor_move_x10(10 * vx, 10 * vy, 10 * w);
 }
 
 /**
@@ -213,7 +243,7 @@ void Motor_MovePulses(const int32_t pulse[MOTOR_NUM])
     {
         Emm_V5_Pos_Control(Motor_Addr[i],
                            motor_dir(i, (int)pulse[i]),
-                           MOTOR_DEF_VEL,
+                           motor_speed_word(i, 10 * MOTOR_DEF_VEL),
                            MOTOR_DEF_ACC,
                            (uint32_t)ABS(pulse[i]),
                            false,
@@ -245,7 +275,7 @@ static uint8_t motor_hold_current(void)
     uint8_t i;
     for (i = 0; i < MOTOR_NUM; ++i)
     {
-        if (!Emm_V5_Hold_Current_Position(Motor_Addr[i]))
+        if (!Emm_V5_Hold_Current_Position(Motor_Addr[i], motor_speed_word(i, 10 * MOTOR_DEF_VEL)))
         {
             Motor_Stop();
             return 0;
@@ -254,16 +284,15 @@ static uint8_t motor_hold_current(void)
     return 1;
 }
 
-/* 站内循环(STATION_LOOP_MS)专用的四轮指令入口(2026-12-06)：内容有变化立即发送；内容不变时
-   最多每WHEEL_CMD_RESEND_MS重发一次。只减少重复帧，指令本身与直接调用Motor_Move/Motor_Stop相同。 */
-static void station_wheels_move(int vx, int vy, int w)
+/* 站内四轮指令入口（0.1 RPM）：变化立即发送，相同指令按发送间隔重发。 */
+static void station_wheels_move_x10(int vx, int vy, int w)
 {
     TickType_t now = xTaskGetTickCount();
 
     if (wheel_cmd_kind != 1u || vx != wheel_cmd_x || vy != wheel_cmd_y || w != wheel_cmd_w ||
         now - wheel_cmd_tick >= pdMS_TO_TICKS(WHEEL_CMD_RESEND_MS))
     {
-        Motor_Move(vx, vy, w);
+        motor_move_x10(vx, vy, w);
         wheel_cmd_kind = 1u;
         wheel_cmd_x = vx;
         wheel_cmd_y = vy;
@@ -384,14 +413,16 @@ static void pulse_build(int32_t out[MOTOR_NUM], uint8_t dir, uint32_t n)
 #define RAW_REGION_FINISH_WAIT_MS 100u  /* 第三块三轴收起后固定等待，再转杯和离站 */
 #define RDK_RAW_BELT_POS         7040 /*原料区专用到站/收尾位置，不改变圆环站点中心*/
 #define RDK_RAW_CLAW_CLOSE_DEG   84.5f   /* 无任务码的纯机构1A夹紧输出角 */
-#define RDK_RAW_REGION_CLAW_CLOSE_DEG 102.0f /* 三区视觉抓取夹紧输出角(2026-12-08, 原98.0: 与粗加工/暂存统一) */
+#define RDK_RAW_REGION_CLAW_CLOSE_DEG 99.0f  /* 三区视觉抓取夹紧输出角(2026-12-10, 原102.0: 与粗加工/暂存统一) */
 #define RDK_RAW_REGION_PRECLAW_DEG 70.0f  /* 三区抓取第1步取料定位时顺带下发的夹爪角度，不等待(2026-12-06) */
 #define RDK_RAW_REGION_OPEN_DEG  45.0f   /* 三区视觉抓取入槽松开输出角，第三块收尾保持此角度 */
 #define RDK_RAW_SERVO180_DEG     30.0f   /* 原料区到站准备及纯机构1A的张开输出角 */
-#define RING_STN_BELT_POS        7100 /*两轮粗加工/两轮暂存共用到站位置，独立于中心标定(2026-11-15, 原7080)*/
+#define RING_STN_BELT_POS        7040 /*两轮粗加工/两轮暂存共用到站位置(2026-12-15, 原7100; 与原料区RDK_RAW_BELT_POS同值)*/
 #define RING_STN_SERVO180_DEG    30.0f   /* 两轮粗加工/暂存驶入及到站预定位张开输出角 */
 #define GRAB_SERVO_DWELL_MS      400u    /* 1A纯机构序列: 舵机步进后驻留时间(夹紧用)；放料夹紧改用PLACE_CLOSE_DWELL_MS */
-#define PLACE_OPEN_DWELL_MS      100u    /*放料/取回松爪驻留: 100ms(2026-11-15, 原400ms)*/
+#define PLACE_STORAGE_LIFT_WAIT_MS 200u  /*暂存第三块单独抬12500后固定等待；ACC255全程约0.44s，200ms会提前放行(2026-12-11, 原600ms)*/
+#define PLACE_OPEN_DWELL_MS      200u    /*放料松爪驻留(2026-12-11, 原100ms)*/
+#define PLACE_RETRIEVE_OPEN_DWELL_MS 100u /*取回松爪驻留: 100ms(2026-11-15, 未改)*/
 #define PLACE_RETRIEVE_CLOSE_DWELL_MS 300u /*取回夹紧驻留: 300ms(2026-11-15, 原400ms共用)*/
 /* 取回下放专用加速度(2026-11-15): ACC 255最大档仅此步生效;
    速度与全局一致3000RPM(手册上限), 其余丝杆动作仍3000/248。 */
@@ -664,6 +695,9 @@ static const TaskStep task_z1[] = {
 #define TURN_CREEP_DEG      15.0f    /* 最后15°固定低速逼近 */
 #define TURN_CREEP_RPM      30       /* 最后15°逼近速度15→30RPM（2倍） */
 #define TURN_SPEED_SCALE    4.2f     /* 远段倍率3.6→4.2；30°~15°平滑降到爬行 */
+#define TURN_90_CREEP_RPM   20       /* 普通90°末段：乘0.75后为15 RPM */
+#define TURN_90_SPEED_SCALE 4.8f     /* 普通90°远段提速，沿用30°~15°减速区 */
+#define TURN_90_RANGE_DEG   10.0f    /* 允许绝对航向转向受起始误差影响 */
 #define TURN_OUT_MAX_RPM    140      /* 转向PID基础限幅70→140RPM（2倍） */
 #define TURN_FAST_DEG       30.0f    /*此角度以内沿用已实测的减速参数*/
 #define TURN_FAST_KP        0.50f    /* 远段比例增量提高2倍，与基础PID输出配套 */
@@ -885,7 +919,7 @@ static uint8_t      debug_motion_index = 0;
 static volatile uint8_t no_next_alarm = 0;  /*MotorTask写，LCD_Task读*/
 #define NO_NEXT_RETRY_MS 300u /* 仅RTOS tick定期检测，不阻塞或跳过未完成操作 */
 enum { NEXT_RETRY_NONE, NEXT_RETRY_LOAD, NEXT_RETRY_MOTION,
-       NEXT_RETRY_DEPART, NEXT_RETRY_FAULT };
+       NEXT_RETRY_DEPART, NEXT_RETRY_FAULT, NEXT_RETRY_WHEEL_SPEED };
 static uint8_t no_next_retry = NEXT_RETRY_NONE;
 static TickType_t no_next_retry_tick;
 static volatile uint8_t key_start_request;
@@ -958,7 +992,7 @@ typedef struct {
     float claw;
 } RawRegionStep;
 static const RawRegionStep raw_region_steps[RAW_REGION_STEP_COUNT] = {
-    { MOTOR_GRAB_WAIT_RM | MOTOR_GRAB_WAIT_LIFT | MOTOR_GRAB_WAIT_BELT, 0, 800, 0, 26000u, 0, RDK_RAW_REGION_PRECLAW_DEG }, /*各轴9F或0.8s(2026-11-17, 原1s; RM等待上限同为0.8s, 2026-12-06); 丝杆26000(2026-12-04, 原27000; 2026-11-27, 原22000); 夹爪顺带到70°不等待(2026-12-06)*/
+    { MOTOR_GRAB_WAIT_RM | MOTOR_GRAB_WAIT_LIFT | MOTOR_GRAB_WAIT_BELT, 0, 800, 0, 25500u, 0, RDK_RAW_REGION_PRECLAW_DEG }, /*各轴9F或0.8s(2026-11-17, 原1s; RM等待上限同为0.8s, 2026-12-06); 丝杆25500(2026-12-10, 原26000); 夹爪顺带到70°不等待(2026-12-06)*/
     { 0, 1, 600u, 0, 0, 0, RDK_RAW_REGION_CLAW_CLOSE_DEG }, /* 夹紧固定600ms(2026-12-08, 原300ms) */
     { MOTOR_GRAB_WAIT_RM | MOTOR_GRAB_WAIT_LIFT, 0, 800, 0, 14200u, ARM_RAW_RIGHT_LIFT_PUL, 0 }, /* 仅右上前两块：回转与抬丝杆14200同时下发(2026-12-06, 原为第3步只回转、第4步单独抬)，两轴到位或满0.8s；执行过则跳过下一步。 */
     { MOTOR_GRAB_WAIT_LIFT, 1, 300, 0, 14200u, 0, 0 }, /* 只在没有执行上一步时(中下/左上/第三块右上)单独抬丝杆 */
@@ -981,7 +1015,7 @@ static struct {
 #define PLACE_LIFT_LOW_WAIT_MS   200u    /* 上述低脉冲目标：最多等0.2秒(2026-11-14取料组要求) */
 #define PLACE_BELT_WAIT_LIMIT_MS 500u    /* 同步带统一：收到9F提前继续，否则0.5秒放行(2026-11-15统一, 原按目标0.75/1.5s) */
 #define PLACE_RETRIEVE_ACC250    250u    /* 取回准备：丝杆到25000的加速度 */
-#define PLACE_RETRIEVE_RETURN_WAIT_MS 1200u /* 取回回槽：同步带和7号轴各自的等待上限 */
+#define PLACE_RETRIEVE_RETURN_WAIT_MS 900u  /* 取回回槽：同步带和7号轴各自等待上限(2026-12-11, 原1200) */
 #define PLACE_SETTLE_MS          200u   /* 放料轴全部到位后，保持夹紧等待机构稳定(2026-12-08, 原100ms) */
 #define PLACE_CLOSE_DWELL_MS      650u   /* 放料夹紧驻留：粗加工与暂存统一(2026-12-07, 原600/400) */
 #define PLACE_AXIS_BELT          1u
@@ -1004,6 +1038,7 @@ typedef struct {
     uint8_t chassis_held; /* 位置保持指令已下发；保持期间不能重复FE或重设当前位置 */
     uint16_t lift_wait_ms; /* 按本阶段丝杆绝对目标选择1.5秒或0.5秒，不按移动距离 */
     uint16_t belt_wait_ms; /* 本阶段同步带等待上限，默认500ms */
+    uint16_t arm_wait_ms;  /* 本阶段7号轴等待上限，默认ARM_ZDT_WAIT_LIMIT_MS(1000)，放料对环步用500 */
     uint32_t drop_lift_target; /* 放料下放目标，普通放料与码垛分开 */
     uint32_t encoder_sequence; /* 里程计始终读取；离站前检查新在线读数，不暂停/恢复任务 */
     TickType_t tick;
@@ -1014,7 +1049,7 @@ static StationPlace station_place;
    已接近1s放行窗口；其它阶段保持248，避免竖直负载触发堵转保护。 */
 static uint8_t place_lift_acc_next = LIFT_POS_ACC;
 static const struct { int32_t belt; uint16_t arm; } place_ring_target[3] = {
-    {5380, ARM_RING_1_PUL}, {7100, ARM_RING_2_PUL}, {8810, ARM_RING_3_PUL}   /* 当前圆环位置标定(2026-12-08 12:33)；放料及粗加工取回共用 */
+    {5370, ARM_RING_1_PUL}, {7090, ARM_RING_2_PUL}, {8800, ARM_RING_3_PUL}   /* 当前圆环位置标定(2026-12-11 01:48, 带各+10脉冲)；放料及粗加工取回共用 */
 };
 
 static uint8_t      debug_rdk_center_sent = 0;
@@ -1063,7 +1098,7 @@ uint8_t Motor_NoNext(void)
 
 const char *Motor_NoNextState(void)
 {
-    static const char *const names[] = {"", "LOAD", "MOTION", "ODOM", "FAULT"};
+    static const char *const names[] = {"", "LOAD", "MOTION", "ODOM", "FAULT", "WHEEL SPEED"};
     return names[no_next_retry];
 }
 
@@ -1824,7 +1859,7 @@ static void grab_pick_complete(void)
                 for (mi = 0; mi < MOTOR_NUM; ++mi)
                     Emm_V5_Pos_Control(Motor_Addr[mi],
                                        motor_dir(mi, (int)pulse4[mi]),
-                                       RAW_RETURN_SHIFT_RPM, MOTOR_DEF_ACC,
+                                       motor_speed_word(mi, 10 * RAW_RETURN_SHIFT_RPM), MOTOR_DEF_ACC,
                                        (uint32_t)ABS(pulse4[mi]),
                                        false, true);
                 Emm_V5_Synchronous_motion(0x00);   /*四轮同步启动, 走完自停*/
@@ -2291,8 +2326,8 @@ static void debug_rdk_center_run(void)
     debug_rdk_center_vy = rdk_center_slew(debug_rdk_center_vy, (float)vy);
     translation = (int)fmaxf(fabsf(debug_rdk_center_vx), fabsf(debug_rdk_center_vy));
     w = line_yaw_output(debug_rdk_center_yaw, translation > 0 ? translation : 1, straight_tune_defaults);
-    station_wheels_move(line_rpm_round(debug_rdk_center_vx),
-                        line_rpm_round(debug_rdk_center_vy), w);
+    station_wheels_move_x10(10 * line_rpm_round(debug_rdk_center_vx),
+                           10 * line_rpm_round(debug_rdk_center_vy), 10 * w);
 }
 
 static void debug_turn_start(float target_yaw)
@@ -2875,7 +2910,7 @@ static void debug_station_work_start(void)
             debug_rdk_stack_start(0); /* 二轮暂存发模式5，完成后进入码垛放料。 */
         else
             debug_rdk_ring_start();
-        /* 里程计持续更新；视觉平均XY→Yaw→平均XY，圆环站点不返回保存位置。 */
+        /* 里程计持续更新；圆环站点并行校准中环XY与Yaw，不返回保存位置。 */
     }
     else
     {
@@ -2923,7 +2958,7 @@ static uint8_t station_place_begin(uint8_t batch, uint8_t storage, uint8_t manua
     station_place.first_storage = (uint8_t)(storage && batch == 1u);
     station_place.stack = (uint8_t)(storage && batch == 2u &&
         job != ROUTE_CMD_RING_PICK && job != ROUTE_CMD_RING_PLACE);
-    station_place.drop_lift_target = station_place.stack ? 33000u : 59600u; /* 粗加工/一轮暂存59600(2026-12-08, 原59000)，二轮暂存码垛33000 */
+    station_place.drop_lift_target = station_place.stack ? 33500u : 59000u; /* 粗加工/一轮暂存59000，二轮暂存码垛33500(2026-12-11, 原33000) */
     phase = PHASE_STATION_PLACE;
     Motor_Stop();
     /* 只在短临界区内读取任务码，防摄像头中断发布新码造成半旧半新。 */
@@ -3030,6 +3065,7 @@ static void station_place_move(uint8_t axes, int32_t belt, uint16_t arm, uint32_
     place_lift_acc_next = LIFT_POS_ACC; /* 每组只消耗一次，默认立即恢复 */
     station_place.axes = axes;
     station_place.belt_wait_ms = PLACE_BELT_WAIT_LIMIT_MS; /* 每组先恢复默认，再由阶段覆盖 */
+    station_place.arm_wait_ms = ARM_ZDT_WAIT_LIMIT_MS;    /* 同上，轴7每轮先恢复默认 */
     station_place.lift_wait_ms = (lift <= PLACE_LIFT_LOW_POS_PUL) ?
         PLACE_LIFT_LOW_WAIT_MS : PLACE_LIFT_WAIT_LIMIT_MS;
 
@@ -3064,9 +3100,7 @@ static uint8_t station_place_move_done(void)
         station_place.lift_done |= (uint8_t)(Lift_ZDT_ReachedGet() ||
             elapsed >= pdMS_TO_TICKS(station_place.lift_wait_ms));
     if (axes & PLACE_AXIS_ARM)
-        station_place.arm_done |= Arm_ZDT_AtTargetWithin(
-            station_place.step == PLACE_RETRIEVE_BELT_ARM ?
-            PLACE_RETRIEVE_RETURN_WAIT_MS : ARM_ZDT_WAIT_LIMIT_MS);
+        station_place.arm_done |= Arm_ZDT_AtTargetWithin(station_place.arm_wait_ms);
     return (uint8_t)((!(axes & PLACE_AXIS_BELT) || station_place.belt_done) &&
                      (!(axes & PLACE_AXIS_LIFT) || station_place.lift_done) &&
                      (!(axes & PLACE_AXIS_ARM) || station_place.arm_done));
@@ -3095,20 +3129,20 @@ static void station_place_run(void)
             /* 仅首块执行取料定位；后续已在返回阶段全部到位，直接进入夹紧。 */
             Servo_SetAngle(45.0f); /* 仅首块提前合拢，不等待。 */
             place_lift_acc_next = 255u; /* 仅本段(2026-12-08)：首块取料下降改最快加速档 */
-            station_place_move(PLACE_AXES_ALL, PLACE_TRAY_BELT_PUL, PLACE_TRAY_ARM_PUL, 24500u); /* 取料丝杆24500(2026-12-08, 原24000) */
+            station_place_move(PLACE_AXES_ALL, PLACE_TRAY_BELT_PUL, PLACE_TRAY_ARM_PUL, 23200u); /* 取料丝杆23200(2026-12-10, 原23800) */
             station_place.belt_wait_ms = 1000u;
             break;
         case PLACE_CLOSE: Servo_SetAngle(g_place_claw_close_deg); break;
         case PLACE_PICK_LIFT:
             if (station_place.first_storage)
             {
-                station_place_move(PLACE_AXIS_LIFT, 0, 0, 10000u);
-                station_place.lift_wait_ms = 1200u;
+                station_place_move(PLACE_AXIS_LIFT, 0, 0, 14000u); /* 首轮暂存抬升与粗加工统一14000(2026-12-11, 原10000) */
+                station_place.lift_wait_ms = 600u;
             }
             else
             {
                 station_place_move(PLACE_AXIS_LIFT, 0, 0, station_place.stack ? 1000u : 14000u);
-                station_place.lift_wait_ms = 1000u; /* 起点改24500后最大抬升23500脉冲约0.84s(2026-12-08, 原600) */
+                station_place.lift_wait_ms = 600u; /* 2026-12-11: 粗加工23200→14000约0.53s; 次轮码垛23200→1000约0.82s会超时, 见注释 */
             }
             break;
         case PLACE_DROP_BELT_ARM:
@@ -3118,11 +3152,13 @@ static void station_place_run(void)
             station_place_move(PLACE_AXIS_BELT | PLACE_AXIS_ARM, place_ring_target[ring].belt,
                                place_ring_target[ring].arm, 0);
             station_place.belt_wait_ms = 500u;   /*带统一0.5s放行*/
+            station_place.arm_wait_ms  = 500u;   /*对环轴7也按0.5s放行(2026-12-11, 原1000)*/
             break;
         }
         case PLACE_DROP_LIFT:
             /* 下发丝杆放料下放指令后，同拍预转下一槽，不等待舵机。 */
             station_place_move(PLACE_AXIS_LIFT, 0, 0, station_place.drop_lift_target);
+            if (station_place.stack) station_place.lift_wait_ms = 700u; /* 码垛下放等700ms(2026-12-11)，普通放料仍默认1000ms */
             if (station_place.pick < 2u)
                 Servo270_SetAngle(grab_pick_servo270_drop[station_place.slot[station_place.pick + 1u]]);
             break;
@@ -3131,13 +3167,16 @@ static void station_place_run(void)
         case PLACE_LIFT_HOME:
             if (station_place.pick < 2u)
             {
-                /* 前两块: 丝杆回取料高度24500(2026-12-08, 原21500: 与首块取料高度统一), 带/RM在BELT_HOME收 */
-                station_place_move(PLACE_AXIS_LIFT, 0, 0, 24500u);
-                station_place.lift_wait_ms = 1500u; /* 59600→24500共35100脉冲按248档约1.03s(2026-12-08, 原1000)；到位帧仍提前继续 */
+                /* 前两块: 丝杆回取料高度23200, 带/RM在BELT_HOME收 */
+                place_lift_acc_next = 255u; /* 2026-12-11: 本段改最快加速档，35400脉冲约0.37s */
+                station_place_move(PLACE_AXIS_LIFT, 0, 0, 23200u);
+                station_place.lift_wait_ms = 200u; /* 2026-12-11(原400): ACC255全程0.37s，200ms放行时约走56%，
+                                                     但后续BELT_HOME轴7需0.6~1s，丝杆会在CLOSE前到23200，取料高度不受影响 */
             }
             else
             {
-                /* 暂存第三块先单独抬丝杆，固定1秒后才收带/RM及转槽。 */
+                /* 暂存第三块先单独抬丝杆，固定600ms后才收带/RM及转槽。 */
+                place_lift_acc_next = 255u; /* 2026-12-11: 本段改最快加速档，46100脉冲约0.44s */
                 station_place_move(PLACE_AXIS_LIFT, 0, 0, 12500u);
             }
             break;
@@ -3153,25 +3192,34 @@ static void station_place_run(void)
                                PLACE_TRAY_BELT_PUL, PLACE_TRAY_ARM_PUL, 0);
             break;
         case PLACE_RETRIEVE_LIFT100:
-            /* 第三块放开后先抬到取回准备高度(ACC250, 2026-11-17, 原248共用),
-               同步带保持在上一目标环位置; 主动到位提前继续，否则0.5s。 */
+            /* 第三块放开后先抬到取回准备高度(ACC255, 2026-12-11, 原250),
+               同步带保持在上一目标环位置; 主动到位提前继续，否则0.3s。 */
             station_place.axes = PLACE_AXIS_LIFT;
             station_place.lift_done = 0;
             station_place.tick = xTaskGetTickCount();
-            station_place.lift_wait_ms = 500u;
+            station_place.lift_wait_ms = 300u;
             Lift_ZDT_ReachedClear();
             vTaskDelay(pdMS_TO_TICKS(2));  /* 发送间隔：避免CAN总线拥堵 */
             Emm_V5_Pos_Control(LIFT_ZDT_ADDR, LIFT_POS_DOWN_DIR,
-                               LIFT_POS_SPEED_RPM, PLACE_RETRIEVE_ACC250,
+                               LIFT_POS_SPEED_RPM, 255u,
                                25000u, true, false);
             break;
         case PLACE_RETRIEVE_TARGET:
         {
             uint8_t ring = (uint8_t)(station_place.ring[station_place.pick] - 1u);
-            /* 同步带与7号轴同时对环；同步带最多700ms，7号轴最多1秒。 */
+            /* 同步带与7号轴同时对环：环3(ring==2)行程最长给1100ms，其余600ms(2026-12-11)。 */
             station_place_move(PLACE_AXIS_BELT | PLACE_AXIS_ARM, place_ring_target[ring].belt,
                                place_ring_target[ring].arm, 0);
-            station_place.belt_wait_ms = 700u;
+            if (ring == 2u)   /* 环3：带8810/轴2490 最远 */
+            {
+                station_place.belt_wait_ms = 1100u;
+                station_place.arm_wait_ms  = 1100u;
+            }
+            else
+            {
+                station_place.belt_wait_ms = 600u;
+                station_place.arm_wait_ms  = 600u;
+            }
             break;
         }
         case PLACE_RETRIEVE_DROP_LIFT:
@@ -3195,15 +3243,16 @@ static void station_place_run(void)
             Servo_SetAngle(g_place_claw_close_deg);
             break;
         case PLACE_RETRIEVE_LIFT50:
-            /* 抬到14500，ACC254；主动到位提前继续，否则最多900ms。 */
+            /* 抬到14500，ACC255(2026-12-11, 原254)；57750→14500共43250脉冲, ACC255约0.42s,
+               主动到位提前继续，否则最多400ms。 */
             station_place.axes = PLACE_AXIS_LIFT;
             station_place.lift_done = 0;
             station_place.tick = xTaskGetTickCount();
-            station_place.lift_wait_ms = 900u;
+            station_place.lift_wait_ms = 400u;
             Lift_ZDT_ReachedClear();
             vTaskDelay(pdMS_TO_TICKS(2));  /* 发送间隔：避免CAN总线拥堵 */
             Emm_V5_Pos_Control(LIFT_ZDT_ADDR, LIFT_POS_DOWN_DIR,
-                               LIFT_POS_SPEED_RPM, 254u,
+                               LIFT_POS_SPEED_RPM, 255u,
                                14500u, true, false);
             break;
         case PLACE_RETRIEVE_BELT_ARM:
@@ -3211,6 +3260,7 @@ static void station_place_run(void)
             station_place_move(PLACE_AXIS_BELT | PLACE_AXIS_ARM,
                                PLACE_TRAY_BELT_PUL, PLACE_TRAY_ARM_PUL, 0);
             station_place.belt_wait_ms = PLACE_RETRIEVE_RETURN_WAIT_MS;
+            station_place.arm_wait_ms  = PLACE_RETRIEVE_RETURN_WAIT_MS; /* 取回归槽仍1200ms */
             break;
         case PLACE_RETRIEVE_SLOT_LIFT:
             /* 丝杆到21700(槽位高度): ACC 255, 速度仍3000;
@@ -3286,7 +3336,8 @@ static void station_place_run(void)
         }
     }
     else if (station_place.step == PLACE_LIFT_HOME && station_place.pick == 2u && station_place.storage)
-        done = (uint8_t)((xTaskGetTickCount() - station_place.tick) >= pdMS_TO_TICKS(1000u));
+        done = (uint8_t)((xTaskGetTickCount() - station_place.tick) >=
+                         pdMS_TO_TICKS(PLACE_STORAGE_LIFT_WAIT_MS)); /* 暂存第三块固定等200ms(2026-12-11, 原600) */
     else if (station_place.step == PLACE_SETTLE)
         done = (uint8_t)((xTaskGetTickCount() - station_place.tick) >=
                          pdMS_TO_TICKS(PLACE_SETTLE_MS));
@@ -3296,9 +3347,12 @@ static void station_place_run(void)
     else if (station_place.step == PLACE_RETRIEVE_CLOSE)
         done = (uint8_t)((xTaskGetTickCount() - station_place.tick) >=
                          pdMS_TO_TICKS(PLACE_RETRIEVE_CLOSE_DWELL_MS)); /*取回夹紧驻留300ms*/
-    else if (station_place.step == PLACE_OPEN || station_place.step == PLACE_RETRIEVE_OPEN)
+    else if (station_place.step == PLACE_OPEN)
         done = (uint8_t)((xTaskGetTickCount() - station_place.tick) >=
-                         pdMS_TO_TICKS(PLACE_OPEN_DWELL_MS));   /*松爪驻留100ms(2026-11-15)*/
+                         pdMS_TO_TICKS(PLACE_OPEN_DWELL_MS));   /*放料松爪驻留200ms(2026-12-11)*/
+    else if (station_place.step == PLACE_RETRIEVE_OPEN)
+        done = (uint8_t)((xTaskGetTickCount() - station_place.tick) >=
+                         pdMS_TO_TICKS(PLACE_RETRIEVE_OPEN_DWELL_MS)); /*取回松爪驻留100ms*/
     else
         done = station_place_move_done();
     if (!done) return;
@@ -3696,12 +3750,47 @@ static void task_step_done(void)
         phase = PHASE_DONE;                           /*单步: 停车等下一动作帧*/
 }
 
+static void motor_configure_speed_units(void)
+{
+    const uint8_t all_wheels = (1u << MOTOR_NUM) - 1u;
+    uint8_t i, tries, seen = 0u, setting_sent = 0u;
+
+    for (tries = 0; tries < 3u && seen != all_wheels; tries++)
+        seen = motor_read_speed_options(0);
+    for (;;)
+    {
+        if (!setting_sent && seen == all_wheels && wheel_rpm_x10_mask != all_wheels)
+        {
+            Motor_Stop();
+            for (i = 0; i < MOTOR_NUM; i++)
+                if (!(wheel_rpm_x10_mask & (1u << i)))
+                    Emm_V5_Modify_S_Vel(Motor_Addr[i], true, true);
+            setting_sent = 1u; /* 保存设置，避免任一驱动单独重启后速度单位改变。 */
+            vTaskDelay(pdMS_TO_TICKS(120));
+            for (tries = 0; tries < 3u && wheel_rpm_x10_mask != all_wheels; tries++)
+                seen = motor_read_speed_options(1);
+        }
+        if (wheel_rpm_x10_mask == all_wheels || (!setting_sent && !wheel_rpm_x10_mask))
+            break;
+        /* 写过设置后只读回，不反复写驱动存储；未确认单位时保持停车。 */
+        Motor_Stop();
+        no_next_retry = NEXT_RETRY_WHEEL_SPEED;
+        no_next_alarm = 1;
+        vTaskDelay(pdMS_TO_TICKS(500));
+        seen = motor_read_speed_options(setting_sent);
+    }
+    no_next_alarm = 0;
+    no_next_retry = NEXT_RETRY_NONE;
+    RingAlign_SetNativeCrawl(wheel_rpm_x10_mask == all_wheels);
+}
+
 void MotorTask(void *pvParameters)
 {
     (void)pvParameters;
 
     /* RTOS启动后等待1s，留出电机驱动器准备时间；上电提示音已在main中完成。 */
     vTaskDelay(pdMS_TO_TICKS(1000));
+    motor_configure_speed_units();
 
 #if MOTOR_TASK_AUTO_DEMO
     Motor_Enable(true);   /* 四轮使能；若电机上电即自使能，这一步可注释掉 */
@@ -4250,6 +4339,7 @@ void MotorTask(void *pvParameters)
                 result.fresh = stack.fresh;
                 result.age_ms = stack.age_ms;
                 result.sequence = stack.sequence;
+                result.received_ms = stack.received_ms;
             }
             else
                 RDK_Ring_GetResult(&result);
@@ -4276,7 +4366,7 @@ void MotorTask(void *pvParameters)
             }
             /* 对位控制按实际时间计算，四轮相同指令按发送间隔重发。 */
             if (!motion.vx && !motion.vy && !motion.w) station_wheels_stop();
-            else station_wheels_move(motion.vx, motion.vy, motion.w);
+            else station_wheels_move_x10(motion.vx, motion.vy, motion.w);
             vTaskDelay(pdMS_TO_TICKS(STATION_LOOP_MS));
             continue;
         }
@@ -4616,6 +4706,10 @@ void MotorTask(void *pvParameters)
         if (phase == PHASE_TURN)
         {
             float rel_now, err, aerr;
+            uint8_t ordinary_90 = (uint8_t)(turn_output_ratio == 1.0f &&
+                fabsf(fabsf(turn_target) - 90.0f) <= TURN_90_RANGE_DEG);
+            int creep_rpm = ordinary_90 ? TURN_90_CREEP_RPM : TURN_CREEP_RPM;
+            float far_scale = ordinary_90 ? TURN_90_SPEED_SCALE : TURN_SPEED_SCALE;
             float turn_scale = 1.0f;
             float turn_transition = 0.0f;
             float turn_min_rpm;
@@ -4640,7 +4734,7 @@ void MotorTask(void *pvParameters)
             }
             aerr = fabsf(err);
 
-            /*远段使用TURN_SPEED_SCALE倍率；进入最后15°前平滑过渡到低速爬行。*/
+            /*远段用对应倍率；进入最后15°前平滑过渡到低速爬行。*/
             TurnPID.Kp = TURN_PID_KP;
             TurnPID.OutMax = TURN_OUT_MAX_RPM;
             if (aerr > TURN_FAST_DEG)
@@ -4650,7 +4744,7 @@ void MotorTask(void *pvParameters)
             }
             if (aerr > TURN_CREEP_DEG)
             {
-                /* 30°到15°平滑降倍率，衔接TURN_CREEP_RPM低速逼近。 */
+                /* 30°到15°平滑降倍率，衔接爬行速度。 */
                 if (aerr < TURN_FAST_DEG)
                     turn_transition = (aerr - TURN_CREEP_DEG) /
                                       (TURN_FAST_DEG - TURN_CREEP_DEG);
@@ -4658,7 +4752,7 @@ void MotorTask(void *pvParameters)
                     turn_transition = 1.0f;
                 turn_transition = turn_transition * turn_transition *
                                   (3.0f - 2.0f * turn_transition);
-                turn_scale = 1.0f + (TURN_SPEED_SCALE - 1.0f) * turn_transition;
+                turn_scale = 1.0f + (far_scale - 1.0f) * turn_transition;
                 TurnPID.Kp *= turn_scale;
                 TurnPID.Kd = TURN_PID_KD * turn_scale;
                 TurnPID.OutMax *= turn_scale;
@@ -4666,12 +4760,12 @@ void MotorTask(void *pvParameters)
             else
                 TurnPID.Kd = TURN_PID_KD;
             TurnPID.OutMin = -TurnPID.OutMax;
-            turn_min_rpm = TURN_CREEP_RPM +
-                           (TURN_MIN_RPM * turn_scale - TURN_CREEP_RPM) * turn_transition;
+            turn_min_rpm = creep_rpm +
+                           (TURN_MIN_RPM * turn_scale - creep_rpm) * turn_transition;
             turn_speed_cap = TurnPID.OutMax;
             if (aerr < TURN_FAST_DEG)
-                turn_speed_cap = TURN_CREEP_RPM +
-                    (TURN_OUT_MAX_RPM * TURN_SPEED_SCALE - TURN_CREEP_RPM) * turn_transition;
+                turn_speed_cap = creep_rpm +
+                    (TURN_OUT_MAX_RPM * far_scale - creep_rpm) * turn_transition;
 
             if ((xTaskGetTickCount() - posrun_start) >= pdMS_TO_TICKS(turn_timeout_ms))
             {
@@ -4708,12 +4802,12 @@ void MotorTask(void *pvParameters)
                 PID_Update(&TurnPID);
                 TurnPID.ErrorInt = 0;
                 /*爬行速度同样过限斜率, 与PID段衔接连续无跳变*/
-                if (creep_dir * TURN_CREEP_RPM > turn_w_last + TURN_SLEW_RPM)
+                if (creep_dir * creep_rpm > turn_w_last + TURN_SLEW_RPM)
                     turn_w_last += TURN_SLEW_RPM;
-                else if (creep_dir * TURN_CREEP_RPM < turn_w_last - TURN_SLEW_RPM)
+                else if (creep_dir * creep_rpm < turn_w_last - TURN_SLEW_RPM)
                     turn_w_last -= TURN_SLEW_RPM;
                 else
-                    turn_w_last = creep_dir * TURN_CREEP_RPM;
+                    turn_w_last = creep_dir * creep_rpm;
                 Motor_Move(0, 0, line_rpm_round((float)turn_w_last * turn_output_ratio * TURN_OUTPUT_SPEED_RATIO));
             }
             else
