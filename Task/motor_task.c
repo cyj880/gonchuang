@@ -400,6 +400,10 @@ static void pulse_build(int32_t out[MOTOR_NUM], uint8_t dir, uint32_t n)
 #define RAW_RETURN_SHIFT_PUL      900u    /*原料区三块夹完回程前: 向左位置模式平移脉冲(2026-11-17, 让开转盘; 原2000)*/
 #define RAW_RETURN_SHIFT_RPM      100u    /*上述平移速度RPM(2026-11-17, 原50共用默认); ACC仍MOTOR_DEF_ACC=200*/
 #define RAW_RETURN_SHIFT_WAIT_MS 1000u    /*上述平移等待窗口(2026-12-16 03:59, 1500→1000ms): 900脉冲@100RPM约0.3s; 窗满才进回程*/
+#define RAW_RETURN_TOL_COUNTS     1000.0f  /* 原料区纵向回程到位容差 */
+#define RAW_RETURN_DECEL_COUNTS   20000.0f /* 原料区纵向回程开始减速的位置误差 */
+#define RAW_RETURN_MAX_RPM        15.0f
+#define RAW_RETURN_FINAL_RPM      4.0f
 #define RDK_CENTER_RESUME_MS      1000u
 #define RDK_CENTER_STALE_MS      300u
 /* 实车确认：AA 55 14 01 FF 14 0D 0A；正式路线到原料区后使用同一组方向。 */
@@ -444,7 +448,8 @@ static void pulse_build(int32_t out[MOTOR_NUM], uint8_t dir, uint32_t n)
 #define RAW_REGION_TARGET_ACC    255u
 #define RAW_REGION_ARM_WAIT_MS   400u    /*原料区第3/5步(RIGHT_ARM/TRANSFER)与第9步PAIR_MOVE夹爪轴等待上限(2026-12-16 03:07, 800→400ms)*/
 #define RAW_REGION_TARGET_ARM_WAIT_MS 600u /*原料区第1步TARGET夹爪轴等待上限(2026-12-16 03:49, 700→600ms) */
-#define RAW_REGION_RETURN_ARM_WAIT_MS 800u /*原料区第8步RETURN夹爪轴等待上限(2026-12-16 16:02, 1000→800ms) */
+#define RAW_REGION_RETURN_ARM_WAIT_MS 800u /*原料区第8步RETURN第三块夹爪轴等待上限(2026-12-16 16:02, 1000→800ms) */
+#define RAW_REGION_RETURN_FIRST2_ARM_WAIT_MS 1500u /*原料区第8步RETURN前两块夹爪轴等待上限(2026-12-16, 800→1500ms) */
 #define RAW_CHASSIS_HOLD_SETTLE_MS   300u /* 转盘对位后，7号轴回识别位与底盘停稳并行 */
 #define BELT_POS_TOL             200     /*到站同步带回读兜底容差(脉冲)*/
 
@@ -1009,7 +1014,7 @@ static const RawRegionStep raw_region_steps[RAW_REGION_STEP_COUNT] = {
     { MOTOR_GRAB_WAIT_LIFT, 1, 200u, 0, 21700u, 0, 0 }, /*TRANSFER后丝杆21700(ACC255)，固定等200ms(2026-12-16 03:49, 原500)*/
     { 0, 1, 150u, 0, 0, 0, RDK_RAW_REGION_OPEN_DEG }, /* 松开固定150ms(2026-12-16 03:49, 原300) */
     { MOTOR_GRAB_WAIT_BELT | MOTOR_GRAB_WAIT_LIFT | MOTOR_GRAB_WAIT_RM,
-      0, 800u, 7100, 2000u, ARM_RAW_READY_PUL, 0 }, /* 前两块返回总窗800ms(2026-12-16 16:02, 1000→800)；轴上限800；第三块使用独立收尾目标(轴1s+固定100ms)。 */
+      0, 1500u, 7100, 2000u, ARM_RAW_READY_PUL, 0 }, /* 前两块返回总窗1500ms(2026-12-16, 800→1500)；三轴到位提前放行、最长1500ms；第三块使用独立收尾目标(轴800ms+固定100ms)。 */
     /* 连抓分支：先抬丝杆，到位或等满200ms后换槽并横移，最后单独下放。 */
     { MOTOR_GRAB_WAIT_LIFT, 0, 200u, 0, 14200u, 0, 0 },
     { MOTOR_GRAB_WAIT_BELT | MOTOR_GRAB_WAIT_RM, 0, 800, 0, 0, 0, RDK_RAW_REGION_PRECLAW_DEG },
@@ -1482,6 +1487,19 @@ static float pos_speed_limit(float output, float error_abs)
             output = pos_speed_last > 0.0f ? pos_speed_last - max_drop :
                                              pos_speed_last + max_drop;
     }
+    if (phase == PHASE_RDK_RETURN)
+    {
+        float ratio = (error_abs - RAW_RETURN_TOL_COUNTS) /
+                      (RAW_RETURN_DECEL_COUNTS - RAW_RETURN_TOL_COUNTS);
+        float return_limit;
+        if (ratio < 0.0f) ratio = 0.0f;
+        if (ratio > 1.0f) ratio = 1.0f;
+        return_limit = RAW_RETURN_FINAL_RPM + (RAW_RETURN_MAX_RPM - RAW_RETURN_FINAL_RPM) *
+                       ratio * ratio * (3.0f - 2.0f * ratio);
+        /* 只给原料区纵向回程加限速，不让同向减速斜率抬高这段的上限。 */
+        if (output > return_limit) output = return_limit;
+        if (output < -return_limit) output = -return_limit;
+    }
     pos_speed_last = output;
     return output;
 }
@@ -1518,6 +1536,9 @@ static PosRunState pos_run_check(int32_t current, uint8_t online)
     TickType_t now = xTaskGetTickCount();
     float err = (float)pos_target - (float)current;
     float aerr = fabsf(err);
+    float tolerance = POS_TOL_COUNTS;
+    if (phase == PHASE_RDK_RETURN) tolerance = RAW_RETURN_TOL_COUNTS;
+    else if (phase == PHASE_SLOW) tolerance = straight_tune_defaults[TUNE_POS_TOL_COUNTS];
 
     if (!online)
     {
@@ -1531,7 +1552,7 @@ static PosRunState pos_run_check(int32_t current, uint8_t online)
         return POS_FAILED;
     }
     /* 低速到位或跨过目标即停，避免采样跳过容差带后反复追赶。 */
-    if (pos_finish_active || aerr <= (phase == PHASE_SLOW ? straight_tune_defaults[TUNE_POS_TOL_COUNTS] : POS_TOL_COUNTS) ||
+    if (pos_finish_active || aerr <= tolerance ||
         (pos_initial_error > 0.0f && err <= 0.0f) ||
         (pos_initial_error < 0.0f && err >= 0.0f))
         return POS_REACHED;
@@ -1954,7 +1975,8 @@ static uint32_t raw_region_lift_acc(void)
 static uint16_t raw_region_arm_wait_ms(void)
 {
     if (raw_region.step == RAW_REGION_TARGET) return RAW_REGION_TARGET_ARM_WAIT_MS;
-    if (raw_region.step == RAW_REGION_RETURN) return RAW_REGION_RETURN_ARM_WAIT_MS;
+    if (raw_region.step == RAW_REGION_RETURN)
+        return (grab_region.pick == 3u ? RAW_REGION_RETURN_ARM_WAIT_MS : RAW_REGION_RETURN_FIRST2_ARM_WAIT_MS);
     return (raw_region.step == RAW_REGION_RIGHT_ARM ||
             raw_region.step == RAW_REGION_TRANSFER || raw_region.step == RAW_PAIR_MOVE) ? RAW_REGION_ARM_WAIT_MS : ARM_ZDT_WAIT_LIMIT_MS;
 }
