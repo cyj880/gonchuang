@@ -6,7 +6,7 @@ camera_base.py —— 相机采集（Camera）和去畸变（Undistorter）两�
 ① 这个文件是干什么的
     给主程序和各个独立工具提供两个和识别算法无关的基础类：
       Camera       打开相机，在后台线程里不停读帧，外面随时能拿到“最新的一帧”；
-                   连续读不到帧时自动重开相机（自救）。
+                   连续读帧失败时释放设备，主程序可接管重连。
       Undistorter  去畸变：镜头拍出来的直线在画面边缘是弯的，这个类按标定参数
                    把画面“掰直”。标定表只算一次，每帧只做一次查表重采样
                    （remap，实测约 5 毫秒）；所有识别都建立在去畸变之后的画面上。
@@ -87,17 +87,19 @@ class Camera:
     read() 是“取走”：一帧只能被取到一次，没有新帧返回 None。
     采集线程是 daemon 线程，程序退出时自动结束；想提前关掉用 close()。
 
-    读帧失败的自我保护：连续读不到帧（默认 50 次，约 1 秒）就关掉相机重新
-    打开，所以相机偶尔卡一下不用管，它会自己恢复。注意重开用的还是构造时
-    的那个设备节点——拔插相机后 /dev/videoN 的编号会变，这时要重启整个程序。
+    连续读帧失败 50 次后释放相机。独立工具默认重开原路径，主程序设置
+    auto_reopen=False，由分发线程重新发现设备。
 
     构造后可以直接读的属性：real_w、real_h、real_fps、real_fourcc，是相机
     实际生效的分辨率、帧率、像素格式（相机不一定支持你请求的值）。"""
 
-    def __init__(self, device, width, height, fps):
+    def __init__(self, device, width, height, fps, *, auto_reopen=True,
+                 validate_open=None):
         """device：设备节点路径（如 /dev/video0）；width、height：分辨率；
-        fps：帧率。构造时就打开相机并起采集线程，打不开抛 RuntimeError。"""
+        fps：帧率。validate_open 在打开设备后、启动采集前校验设备路径。"""
         self._settings = (width, height, fps)
+        self._auto_reopen = auto_reopen
+        self._validate_open = validate_open
         self._open(device, *self._settings)
         self._lock = threading.Lock()
         self._frame = None            # 最新一帧和实际采集时间
@@ -130,6 +132,8 @@ class Camera:
             fourcc_int = int(cap.get(cv2.CAP_PROP_FOURCC))
             self.real_fourcc = ''.join(chr((fourcc_int >> (8 * i)) & 0xFF)
                                        for i in range(4))
+            if self._validate_open is not None:
+                self._validate_open(device)
         except Exception:
             cap.release()
             raise
@@ -141,21 +145,24 @@ class Camera:
                   f'请以实际分辨率重新标定！')
 
     def _read_loop(self):
-        """采集线程主体：读到一帧就更新“最新帧”；连续失败到 50 次就重开相机。"""
+        """采集最新帧，连续失败到 50 次时释放设备。"""
         # 读取、重开、最终释放都在采集线程中串行执行。
         try:
             while not self._stop_evt.is_set():
                 try:
                     ok, frame = self.cap.read()
-                except cv2.error:
+                except (cv2.error, OSError):
                     ok, frame = False, None
                 if not ok or frame is None:
                     self._fail_count += 1
                     if self._fail_count >= 50:
-                        print('[camera][警告] 连续读帧失败，尝试重新打开设备')
-                        self.cap.release()
                         with self._lock:
                             self._frame = None
+                        if not self._auto_reopen:
+                            print('[camera][警告] 连续读帧失败，交由分发线程重新识别设备')
+                            return
+                        print('[camera][警告] 连续读帧失败，尝试重新打开设备')
+                        self.cap.release()
                         if self._stop_evt.wait(0.3):
                             return
                         try:
@@ -183,6 +190,11 @@ class Camera:
     def read(self):
         """取走最新帧；无新帧返回 None。"""
         return self.read_sample()[0]
+
+    @property
+    def needs_reopen(self):
+        """采集线程已退出，分发线程可以关闭本实例并重新发现设备。"""
+        return not self._thread.is_alive()
 
     def close(self):
         """停掉采集线程并释放相机。返回是否真的释放成功（线程已结束且已关）。"""

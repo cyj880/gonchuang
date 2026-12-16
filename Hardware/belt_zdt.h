@@ -13,8 +13,8 @@
 #define BELT_POS_CENTER_PUL        7050   /* 当前中心标定位 */
 #define BELT_POS_GRAB_PUL          1540   /* 全车取料/收回目标：原1400改为1540 */
 #define BELT_POS_POSITIVE_DIR      0u     /* 正绝对目标的dir字节: 0=CW；非本次运动方向 */
-#define BELT_POS_SPEED_RPM         1800u   /* 电机端转速，RPM(2026-12-15, 2200→1800) */
-#define BELT_POS_ACC               200u   /* 驱动器加速度档位(2026-12-15, 220→200: 同步带降速降加速) */
+#define BELT_POS_SPEED_RPM         2500u   /* 电机端转速，RPM(2026-12-15, 2200→2500) */
+#define BELT_POS_ACC               230u   /* 驱动器加速度档位(2026-12-15, 210→230) */
 
 /* 上电碰撞回零(2026-12-05)：与丝杆共用同一套流程，main.c在调度器启动前调用。
    向坐标减小方向(CCW，即7000→3000的方向)撞机械最逆时针处，完成后把停留位置清零。 */

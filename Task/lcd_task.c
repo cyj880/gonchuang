@@ -218,8 +218,23 @@ static void lcd_odom_center_line(void)
         else snprintf(line, sizeof(line), "B:9F:%c T:%ld",
                       grab.feedback & MOTOR_GRAB_WAIT_BELT ? 'Y' : 'N', (long)grab.belt_target);
         LCD_Printf(0, 110, LCD_6X8, "%-21s", line);
-        LCD_Printf(0, 122, LCD_6X8, "%-21s", "");
-        LCD_Printf(0, 134, LCD_6X8, "%-21s", "ARM7 0.8s, step8 1s");
+        if (grab.stage == 3u)
+        {
+            snprintf(line, sizeof(line), "M%u L:%02X R:%02X C:%02X", (unsigned)Raw_Grab_Mode,
+                     (unsigned)grab.left, (unsigned)grab.right, (unsigned)grab.center);
+            LCD_Printf(0, 122, LCD_6X8, "%-21s", line);
+            if (grab.next_region)
+                snprintf(line, sizeof(line), "Now:%u Next:%u R%u", (unsigned)grab.color,
+                         (unsigned)grab.next_color, (unsigned)grab.next_region);
+            else
+                snprintf(line, sizeof(line), "Now:%u Next:--", (unsigned)grab.color);
+            LCD_Printf(0, 134, LCD_6X8, "%-21s", line);
+        }
+        else
+        {
+            LCD_Printf(0, 122, LCD_6X8, "%-21s", "");
+            LCD_Printf(0, 134, LCD_6X8, "%-21s", "ARM7 0.8s, step8 1s");
+        }
         snprintf(line, sizeof(line), "step time:%2lus", (unsigned long)(grab.elapsed_ms / 1000u));
         LCD_Printf(0, 146, LCD_6X8, "%-21s", line);
         return;
@@ -271,18 +286,22 @@ static void lcd_odom_center_line(void)
     }
     else if (RDK_GrabActive())
     {
-        /* 原料区夹取等待页: ACK/最近0x11报告 + 原始字节, 判断链路卡在哪 */
-        uint8_t ack_seen;
+        uint8_t ack_seen, seen;
         RDK_GrabReport report;
         char line[22];
-        RDK_GrabPeek(&ack_seen, &report);
-        LCD_SetColor(report.state == RDK_GRAB_STATE_READY ? LCD_GREEN : LCD_YELLOW);
-        if (report.state == 0xFFu)
-            snprintf(line, sizeof(line), "G S:-- C:-- R:--");
+        seen = RDK_GrabPeek(&ack_seen, &report);
+        LCD_SetColor(ack_seen ? LCD_GREEN : LCD_YELLOW);
+        snprintf(line, sizeof(line), "M%u Want:%u ACK:%c", (unsigned)Raw_Grab_Mode,
+                 (unsigned)grab.color, ack_seen ? 'Y' : 'N');
+        LCD_Printf(0, 76, LCD_6X8, "%-21s", line);
+        if (seen)
+            snprintf(line, sizeof(line), "L:%02X R:%02X C:%02X", (unsigned)report.left,
+                     (unsigned)report.right, (unsigned)report.center);
         else
-            snprintf(line, sizeof(line), "G S:%u C:%u R:%u A:%c", (unsigned)report.state,
-                     (unsigned)report.color, (unsigned)report.region, ack_seen ? 'Y' : 'N');
+            snprintf(line, sizeof(line), "L:-- R:-- C:--");
         LCD_Printf(0, 86, LCD_6X8, "%-21s", line);
+        LCD_Printf(0, 110, LCD_6X8, "%-21s", "");
+        LCD_Printf(0, 122, LCD_6X8, "%-21s", "");
         {
             uint8_t tap[8], i;
             char hex[20];

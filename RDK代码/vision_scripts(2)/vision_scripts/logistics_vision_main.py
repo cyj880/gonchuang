@@ -8,7 +8,7 @@ logistics_vision_main.py —— 单进程多模式视觉主程序（无 ROS2）
     为内核，移植 ROS2 桥接层（ring_serial_bridge_node / ring_serial_protocol /
     mode_gate）的语义，构成单进程多模式框架。实现 raw/ring/material_all/
     material_track/turntable/stacked/qr 全部七模式（qr=扫码，2026-11-25）。物料追踪以固定抓取区+
-    转盘运动状态机判停稳（material_grasp.py），0x11 以 10Hz 连续流回传
+    转盘运动状态机判停稳（material_grasp.py），0x11 或 0x1A 以约 10Hz 回传
     状态与矩质心（草案）。
 
 线程架构（照抄 ROS 节点语义，线程替代节点）：
@@ -28,7 +28,8 @@ logistics_vision_main.py —— 单进程多模式视觉主程序（无 ROS2）
 串口协议（移植自 ring_serial_protocol.py，语义原样）：
     帧 = AA 55 + 命令 + 长度 + payload + 校验和 + 0D 0A；
     checksum = (命令+长度+payload和) & 0xFF；
-    0x10 模式命令（STM32→视觉）：payload[0]=模式号（material_track 附颜色；06=qr 扫码）；
+    0x10 模式命令（STM32→视觉）：material_track 载荷为 03 COLOR [FORMAT]，
+         FORMAT 省略或为 00 时回传 0x11，为 01 时回传 0x1A。
     0x11 物料状态/夹取帧（视觉→STM32，三抓取区版 2026-11-15）：
          AA 55 11 03 STATE COLOR REGION CK 0D 0A（STATE 用 material_grasp
          枚举，5=READY；REGION 0=无/1=近端/2=左远端/3=右远端，仅 STATE=5
@@ -39,16 +40,16 @@ logistics_vision_main.py —— 单进程多模式视觉主程序（无 ROS2）
          单片机抓取条件 = STATE==5 且 COLOR==期望，按 REGION 对应机构
          位姿；乙路线：每抓一次重发一条同色命令开新周期（同色重臂保留
          motion_confirmed）。
+    0x1A 三抓取区颜色（视觉→STM32）：停稳期间约 10Hz，载荷按左上、右上、
+         中下排列，每区一个字节：00=空，01~06=颜色，FF=歧义。
     0x13 已识别圆环结果（视觉→STM32）：
          payload = count + yaw_valid + yaw×100(int16) + 每环[id, x:u16, y:u16]，
          站点按 (x,y) 排序、最多 3 个、绝对 640x480 像素坐标。
     0x19 扫码结果（视觉→STM32，2026-11-25，按《RDK扫码开发说明》）：
          AA 55 19 0C + 12 个 ASCII 数字（'1'~'6'）+ CK + 0D 0A，共 19 字节；
-         载荷是数字字符 0x31~0x36，不是数值 0x01~0x06。进入 qr 模式（0x10
-         载荷 06）后开始扫码，**每扫到一次任务码就立即发一次**（2026-11-25
-         用户确认：扫码一次发一次；同一个码一直摆在画面里只算一次，离开画面
-         >1s 再出现算新的一次）；--qr-repeat N 可额外重发 N 次（100ms 间隔），
-         默认 0。不套用圆环的 300ms 过期规则。
+         进入 qr 模式后保留首个确认码。首帧完整写出后锁定扫码并回到 raw。
+         STM32 重发 06 时补发同一帧，下一条有效的非扫码模式指令取消补发。
+         --qr-repeat N 可额外重发 N 次（100ms 间隔），默认 0。
 
 ring 发送语义（逐条复刻 ring_serial_bridge_node）：
     仅 ring 模式发送；30Hz；结果时间戳超 0.3s 视为过期发空帧；ring_pending
@@ -62,9 +63,8 @@ ring 发送语义（逐条复刻 ring_serial_bridge_node）：
 
 相机分工（2026-11-25）：cam1 = HJ USB 2.0 Camera（--device，识别主相机，
 0~5 全部识别模式）；cam2 = UNIQUESKY_CAR_CAMERA（--qr-device，扫码）。
-cam1/cam2 按 USB ID 解析，不受 /dev/videoN 枚举顺序影响。两路不能同时
-取流（同一条 USB 2.0 总线），扫码或 j 预览期间识别相机自动暂停，退出后
-自动恢复（约 0.5s）。
+每次打开或重连都校验 USB ID 和采集节点。两路共用 USB 2.0 总线，切换时等
+旧相机释放再打开新相机。完成本轮扫码后，重启主程序才可再次启用 cam2。
 """
 
 import argparse
@@ -72,11 +72,14 @@ import glob
 import math
 import os
 import re
+import stat
 import struct
 import sys
 import threading
 import time
 from collections import deque
+from dataclasses import dataclass
+from functools import partial
 
 import cv2
 import numpy as np
@@ -93,7 +96,7 @@ from ring_hough_standalone import (Camera, Undistorter, RingDetector,
                                    GroupTracker, select_three)
 from qr_scanner import QrScanner, TASK_QR
 from mode_worker import ModeWorker
-from material_modes import MaterialModeWorker
+from material_modes import MaterialModeWorker, REGION_COLOR_AMBIGUOUS
 from turntable_detector import TurntableDetector, focal_px_of
 from material_grasp import GraspParams, STATE_READY
 from material_color_detect import DEFAULT_CONFIG, COLOR_NAMES, draw_debug_label
@@ -112,13 +115,14 @@ from ring_refine import RingRefiner
 # 所有发出去的帧都由下面的 encode_frame() 拼出来；收进来的由 FrameParser 拆开。
 #
 # 命令号一览（方向以视觉端为准）：
-#   0x10  收  模式命令，STM32 → 视觉，载荷 1 字节模式号（material_track 再带 1 字节颜色）
+#   0x10  收  模式命令，STM32 → 视觉（material_track 带颜色和可选的回传格式）
 #   0x11  发  物料状态/夹取帧，视觉 → STM32
 #   0x12  发  旧版圆环结果帧（没有工位编号），0x13 借用它的打包函数
 #   0x13  发  圆环结果（带工位编号 1/2/3），圆环模式 30Hz 发这个
 #   0x14  发  码垛结果（中环圆心和 yaw）
 #   0x18  发  物料追踪命令的应答
 #   0x19  发  扫码结果（任务码）
+#   0x1A  发  左上、右上、中下三个抓取区的颜色
 # 模式号：0 raw、1 ring、2 material_all、3 material_track、4 turntable、
 #         5 stacked、6 qr
 # ---------------------------------------------------------------------------
@@ -131,6 +135,8 @@ MATERIAL_GRASP_RESULT = 0x11
 STACKED_RESULT = 0x14
 MATERIAL_TRACK_ACK = 0x18
 QR_RESULT = 0x19
+MATERIAL_REGION_COLORS_RESULT = 0x1A
+MATERIAL_REPORT_LEGACY, MATERIAL_REPORT_REGIONS = 0, 1
 QR_MODE = 0x06
 QR_PERIOD_S = 0.10          # 扫码结果重发的间隔（秒）
 
@@ -161,36 +167,74 @@ def _read_text(path):
         return ''
 
 
-def resolve_camera(spec):
-    """把 cam1/cam2 解析成实际设备节点，返回 (路径, 说明)。
+@dataclass(frozen=True)
+class CaptureIdentity:
+    usb_id: tuple
+    product: str
+    sysfs_node: str
+    usb_address: str
+    device_stat: tuple
 
-    cam1 = HJ（0c45:636b，识别主相机），cam2 = UNIQUESKY（1bcf:0b09，
-    扫码相机）；其它写法（如 /dev/video2、/dev/v4l/by-id/...）原样返回。
-    找不到时也原样返回，交给 Camera 报错并重试。
 
-    为什么不直接写 /dev/video0：同一个相机每次插拔、重启后分到的编号都可能
-    变，但它的 USB 厂商号和产品号不变，所以每次启动时按这两个号去找。
-    """
+def _capture_identity(path):
+    """通过字符设备号关联 sysfs，读取采集节点及 USB 身份。"""
+    try:
+        device = os.stat(path)
+    except OSError:
+        return None
+    if not stat.S_ISCHR(device.st_mode):
+        return None
+    number = f'{os.major(device.st_rdev)}:{os.minor(device.st_rdev)}'
+    node = os.path.realpath('/sys/dev/char/' + number)
+    if not re.search(r'/video4linux/video\d+$', node) or \
+            _read_text(node + '/index') != '0':
+        return None
+    parent = os.path.dirname(node)
+    while parent != '/sys' and parent.startswith('/sys/'):
+        usb_id = (_read_text(parent + '/idVendor'), _read_text(parent + '/idProduct'))
+        if all(usb_id):
+            address = _read_text(parent + '/devnum')
+            if not address:
+                return None       # 设备可能刚从 sysfs 移除
+            return CaptureIdentity(usb_id, _read_text(parent + '/product'), node,
+                                   address, (device.st_dev, device.st_ino, device.st_rdev))
+        parent = os.path.dirname(parent)
+    return None
+
+
+def _resolve_capture(spec, camera_name):
+    """优先使用已校验的指定路径，否则查找角色对应的唯一采集节点。"""
+    expected = CAMERA_IDS[camera_name]
     if spec not in CAMERA_IDS:
-        return spec, spec
-    want_vid, want_pid = CAMERA_IDS[spec]
+        identity = _capture_identity(spec)
+        if identity is not None and identity.usb_id == expected:
+            return spec, identity
+    matches = []
     for node in sorted(glob.glob('/sys/class/video4linux/video*')):
-        if _read_text(node + '/index') != '0':      # 只认采集节点
-            continue
-        # 一台相机会占两个 /dev/videoN：一个采集、一个输出/元数据，index=0 的
-        # 才是采集节点。下面从节点真实路径里取出它所在的 USB 端口（形如 1-1.4）
-        match = re.search(r'/(\d+-\d+(?:\.\d+)*):1\.\d+/video4linux/video\d+$',
-                          os.path.realpath(node))
-        if match is None:
-            continue
-        # 拿端口号去 /sys/bus/usb/devices/ 下查这台设备的厂商号、产品号
-        port = match.group(1)
-        vid = _read_text('/sys/bus/usb/devices/%s/idVendor' % port)
-        pid = _read_text('/sys/bus/usb/devices/%s/idProduct' % port)
-        if (vid, pid) == (want_vid, want_pid):
-            name = _read_text('/sys/bus/usb/devices/%s/product' % port)
-            return '/dev/' + os.path.basename(node), f'{name} {vid}:{pid}'
-    return spec, '未找到（检查是否插好）'
+        path = '/dev/' + os.path.basename(node)
+        identity = _capture_identity(path)
+        if identity is not None and identity.usb_id == expected:
+            matches.append((path, identity))
+    if len(matches) == 1:
+        return matches[0]
+    reason = '未找到对应的采集节点' if not matches else '找到多个匹配的采集节点'
+    raise RuntimeError(f'{camera_name} ({":".join(expected)}): {reason}')
+
+
+def _validate_capture(path, expected):
+    if _capture_identity(path) != expected:
+        raise RuntimeError(f'{path} 打开期间采集节点或 USB 身份发生变化')
+
+
+def resolve_camera(spec, camera_name=None):
+    """为启动日志和独立查询解析设备，提供角色时校验显式路径。"""
+    if camera_name is None and spec not in CAMERA_IDS:
+        return spec, spec
+    try:
+        path, identity = _resolve_capture(spec, camera_name or spec)
+    except RuntimeError as exc:
+        return spec, str(exc)
+    return path, f'{identity.product} {":".join(identity.usb_id)}'
 
 
 def _checksum(command, payload):
@@ -211,10 +255,10 @@ def encode_frame(command, payload=b""):
             + bytes((_checksum(command, payload),)) + TAIL)
 
 
-def encode_mode(mode, color=None):
+def encode_mode(mode, color=None, report_format=None):
     """0x10 模式选择帧（STM32→视觉）。
 
-    把模式号打包成一帧；material_track 必须再带颜色号 1~6，其它模式不能带。
+    material_track 必须带颜色 1~6，可带回传格式 0 或 1。
     主要给自检脚本（tools/verify_protocol_modes.py）造测试帧用。"""
     if mode not in MODE_NAMES:
         raise ValueError("unknown mode: %s" % mode)
@@ -222,15 +266,19 @@ def encode_mode(mode, color=None):
         if color is None or not 1 <= int(color) <= 6:
             raise ValueError("material_track requires color 1..6")
         payload = bytes((mode, int(color)))
-    elif color is not None:
-        raise ValueError("color is only valid for material_track")
+        if report_format is not None:
+            if report_format not in (MATERIAL_REPORT_LEGACY, MATERIAL_REPORT_REGIONS):
+                raise ValueError("material report format must be 0 or 1")
+            payload += bytes((report_format,))
+    elif color is not None or report_format is not None:
+        raise ValueError("color and report format are only valid for material_track")
     else:
         payload = bytes((mode,))
     return encode_frame(COMMAND, payload)
 
 
 def decode_mode(payload):
-    """拆 0x10 命令的载荷，返回 (模式号, 颜色号)；载荷不合法返回 None。
+    """拆 0x10 载荷，返回 (模式号, 颜色号[, 回传格式])，非法返回 None。
 
     颜色号只有 material_track 有（1~6），其它模式是 None。非法载荷直接当
     没收到，不报错。"""
@@ -238,8 +286,12 @@ def decode_mode(payload):
         return None
     mode = payload[0]
     if mode == MATERIAL_TRACK:
-        if len(payload) != 2 or not 1 <= payload[1] <= 6:
+        if len(payload) not in (2, 3) or not 1 <= payload[1] <= 6:
             return None
+        if len(payload) == 3:
+            if payload[2] not in (MATERIAL_REPORT_LEGACY, MATERIAL_REPORT_REGIONS):
+                return None
+            return mode, payload[1], payload[2]
         return mode, payload[1]
     if len(payload) != 1:
         return None
@@ -363,6 +415,16 @@ def encode_material_track_ack(color):
     if not 1 <= int(color) <= 6:
         raise ValueError("color must be 1..6")
     return encode_frame(MATERIAL_TRACK_ACK, bytes((int(color),)))
+
+
+def encode_material_region_colors(region_colors):
+    """0x1A 左上、右上、中下各一个颜色字节。0 为空，0xFF 为歧义。"""
+    payload = bytes(region_colors)
+    if len(payload) != 3 or any(color not in COLOR_NAMES
+                                and color not in (0, REGION_COLOR_AMBIGUOUS)
+                                for color in payload):
+        raise ValueError("expected three region colors (0..6 or 0xFF)")
+    return encode_frame(MATERIAL_REGION_COLORS_RESULT, payload)
 
 
 def encode_stacked_result(result):
@@ -757,7 +819,11 @@ class SerialLink(threading.Thread):
             decoded = decode_mode(payload)
             if decoded is None:
                 continue
-            self.on_mode(mode_command(*decoded))
+            command = mode_command(*decoded[:2])
+            if len(decoded) == 3 and decoded[2] == MATERIAL_REPORT_REGIONS:
+                self.on_mode(command, report_format=MATERIAL_REPORT_REGIONS)
+            else:
+                self.on_mode(command)
             if decoded[0] == MATERIAL_TRACK:
                 # 命令应答（0x18）：重臂完成后立即回执，含同色重复命令
                 self.send(encode_material_track_ack(decoded[1]))
@@ -927,7 +993,7 @@ class VisionPublisher(threading.Thread):
                       结果超过 0.3 秒没更新就发空帧，告诉下位机“现在没有”
       turntable       10Hz，检出时发旧版 66 01 x y 77 帧，没检出不发
       stacked         10Hz，每周期发一帧 0x14，没检出发空帧
-      material_track  转盘停稳期间 10Hz 发 0x11，没停稳不发
+      material_track  转盘停稳期间约 10Hz 发 0x11 或 0x1A
       qr              扫到一次发一次 0x19，--qr-repeat 可额外重发几次
     raw、material_all 只出画面，不发。
     线程每 33 毫秒转一圈（按最快的 ring 算），别的模式各自记“下次该发的
@@ -964,10 +1030,11 @@ class VisionPublisher(threading.Thread):
         self._next_stacked_tx = 0.0
         self._tt_reported = False
         self._next_material_tx = 0.0
-        self._next_qr_tx = 0.0          # qr：发送节流（仅重发时用）
-        self.qr_repeat = 0              # 同一任务码额外重发次数（0=只发一次）
-        self._qr_sent_id = -1           # 已发送的 scan_id（按扫码事件去重）
-        self._qr_sent_count = 0         # 本次扫码事件已发帧数
+        self.qr_repeat = 0
+        self._qr_frame = None          # 首帧写出后，保留到 STM32 发来下一模式
+        self._next_qr_tx = 0.0
+        self._qr_repeats_left = 0
+        self._qr_retry_requested = False
         self._last_warn = ''
         self._last_warn_t = 0.0
 
@@ -991,9 +1058,17 @@ class VisionPublisher(threading.Thread):
         self._mode_since_ns = time.monotonic_ns()
         self._tt_reported = False
         self._next_material_tx = 0.0
-        self._next_qr_tx = 0.0
-        self._qr_sent_id = -1
-        self._qr_sent_count = 0
+
+    def request_qr_retry(self):
+        """STM32 重发 06 时调度一次补发。调用方持有模式锁。"""
+        if self._qr_frame is not None:
+            self._qr_retry_requested = True
+
+    def confirm_qr_delivery(self):
+        """STM32 进入下一模式时取消所有补发。调用方持有模式锁。"""
+        self._qr_frame = None
+        self._qr_repeats_left = 0
+        self._qr_retry_requested = False
 
     def run(self):
         """线程主体：每圈读一次当前模式，调用对应的 _publish_*。"""
@@ -1002,11 +1077,14 @@ class VisionPublisher(threading.Thread):
             # 切换与发送互斥，避免已切到物料/raw后仍发送一次旧模式结果。
             with self.manager._lock:
                 mode = self.manager.active_mode
-                if self.link is not None:
-                    # 异常自愈：单个坏结果（如编码契约 violation）只跳过
-                    # 本拍，发送线程绝不退出——退出即该模式永久静默且
-                    # 切模式无法恢复（2026-11-13 实测复现的漏洞）。
-                    try:
+                try:
+                    qr = self.workers.get('qr')
+                    if mode == 'qr' or (qr is not None and not self.manager.qr_locked
+                                        and qr.first_task is not None):
+                        self._publish_qr()
+                        mode = self.manager.active_mode
+                    if self.link is not None and mode != 'qr':
+                        self._publish_qr_retry()
                         if mode == 'ring':
                             self._publish_ring()
                         elif mode == 'turntable':
@@ -1015,10 +1093,8 @@ class VisionPublisher(threading.Thread):
                             self._publish_stacked()
                         elif mode.startswith('material_track '):
                             self._publish_material()
-                        elif mode == 'qr':
-                            self._publish_qr()
-                    except Exception as exc:
-                        self._warn_tx(mode, exc)
+                except Exception as exc:
+                    self._warn_tx(mode, exc)
             self._stop_evt.wait(max(
                 0.0, min(self.ring_period, self.turntable_period) -
                 (time.monotonic() - loop_start)))
@@ -1110,15 +1186,7 @@ class VisionPublisher(threading.Thread):
                 self._tt_reported = True
 
     def _publish_material(self):
-        """0x11 停稳期间 10Hz 持续发送（三抓取区版）：
-
-        转盘确认转动且低速证据攒满（停稳，与目标是否在区内无关）后持续
-        发送：目标在优先级最高的有效区 → STATE=5+REGION（可夹取，乙路线
-        下单片机抓完重发同色命令开新周期）；无有效区 → STATE=0/1/6 且
-        REGION=0。单片机收到首帧即夹取并关闭通道，后续重复帧被丢弃——
-        对 RDK 无影响，RDK 不需要单片机任何回传。物料被夹走/盘再转动
-        （未停稳）即静默，恢复停稳自动继续；写失败下个节拍用新鲜帧重试；
-        未停稳/全部歧义/目标色不可见静默。"""
+        """停稳期间以约 10Hz 发送本周期选定的 0x11 或 0x1A。"""
         now = time.monotonic()
         if now < self._next_material_tx:
             return
@@ -1141,6 +1209,9 @@ class VisionPublisher(threading.Thread):
         #   追踪的颜色就是当前命令里的颜色；
         #   结果不早于这次切进物料模式的时刻；
         #   结果足够新（没超过 grasp_params.result_ttl_s）。
+        if self.manager.material_report_format == MATERIAL_REPORT_REGIONS:
+            self.link.send(encode_material_region_colors(result['region_colors']))
+            return
         # 可夹取时 STATE 固定发 5（READY），否则发 worker 算出来的状态码
         state = STATE_READY if result.get('grasp_ready') else \
             int(result.get('state', 0))
@@ -1148,43 +1219,43 @@ class VisionPublisher(threading.Thread):
         self.link.send(encode_material_state_frame(state, color, region))
 
     def _publish_qr(self):
-        """0x19：扫到一次发一次（每次扫码事件发 1 帧，不等应答、不重复）。
-
-        扫码事件由 QrScanner 判定：换了码，或同一个码离开画面 >1s 再出现。
-        --qr-repeat N 可额外重发 N 次（100ms 间隔）用于联调，默认 0。
-        结果不过期（离开 qr 模式时由 stop_mode 清缓存，不会泄漏到别的模式）。
-        scan_id 是扫码器给每次“扫码事件”编的号：号变了就是新的一次，立刻发；
-        号没变就是同一次，只有 qr_repeat 大于 0 时才按 100ms 间隔重发。
-        """
+        """完整写出首帧后锁定扫码并恢复 raw。调用方持有模式锁。"""
         worker = self.workers.get('qr')
         if worker is None:
             return
-        with worker.lock:
-            result = dict(worker.latest)
-            scan_id = getattr(worker, 'scan_id', 0)
-        if not result.get('digits') or \
-                result.get('generation') != worker.generation:
-            return
-        frame = encode_task_qr(result.get('text', ''))
+        task = worker.first_task
+        if task is None:
+            with worker.lock:
+                result = worker.latest
+                if result.get('generation') != worker.generation:
+                    return
+                task = result.get('digits', '')
+        frame = encode_task_qr(task)
         if frame is None:
             return
+        if self.manager.serial_enabled:
+            if self.link is None or not self.link.send(frame):
+                return
+            self._qr_frame = frame
+            self._qr_repeats_left = self.qr_repeat
+            self._next_qr_tx = time.monotonic() + QR_PERIOD_S
+            print(f'[QR TX] 已发送: {frame.hex(" ").upper()}')
+        else:
+            print(f'[QR] 任务码已确认（纯视觉）: {task}')
+        self.manager._complete_qr_locked()
+
+    def _publish_qr_retry(self):
+        """按现有间隔补发缓存帧。相机和模式切换由 ModeManager 负责。"""
+        if self._qr_frame is None or not (self._qr_retry_requested or self._qr_repeats_left):
+            return
         now = time.monotonic()
-        if scan_id != self._qr_sent_id:      # 新的一次扫码：立刻发一次
-            if self.link.send(frame):        # 失败就留到下个周期重试
-                self._qr_sent_id = scan_id
-                self._qr_sent_count = 1
-                self._next_qr_tx = now + QR_PERIOD_S
-                print(f'[QR TX] 已发送: {frame.hex(" ").upper()}')
-            return
-        if self._qr_sent_count > self.qr_repeat:     # 默认 0：不再重发
-            return
         if now < self._next_qr_tx:
             return
         self._next_qr_tx = now + QR_PERIOD_S
-        if self.link.send(frame):
-            self._qr_sent_count += 1
-            print(f'[QR TX] 重发 {self._qr_sent_count - 1}/{self.qr_repeat}: '
-                  f'{frame.hex(" ").upper()}')
+        if self.link.send(self._qr_frame):
+            self._qr_retry_requested = False
+            self._qr_repeats_left = max(0, self._qr_repeats_left - 1)
+            print(f'[QR TX] 补发: {self._qr_frame.hex(" ").upper()}')
 
     def _publish_stacked(self):
         """码垛连续流: 10Hz 每周期发一帧, 未检测发 FLAGS=0 空帧(0x14 草案)。
@@ -1228,9 +1299,11 @@ class ModeManager:
         self.publisher = publisher
         self.serial_enabled = serial_enabled
         self.track_color = track_color
+        self.material_report_format = MATERIAL_REPORT_LEGACY
         self._lock = threading.Lock()
         self.implemented = set(workers.keys())
         self.qr_preview = False        # 是否在用窗口预览扫码相机（按 j）
+        self.qr_locked = False         # 本次进程已完成首扫
         self.active_mode = self._normalize(start_mode)
         self._activate(self.active_mode)
         print(f'[mode] 初始模式: {self.active_mode}'
@@ -1267,48 +1340,59 @@ class ModeManager:
         elif worker is not None:
             worker.start_mode()
 
-    def request_mode(self, mode_str):
+    def request_serial_mode(self, mode_str, *, report_format=MATERIAL_REPORT_LEGACY):
+        return self.request_mode(mode_str, report_format=report_format, from_serial=True)
+
+    def request_mode(self, mode_str, *, report_format=MATERIAL_REPORT_LEGACY,
+                     from_serial=False):
         """切模式的唯一入口（串口命令和窗口按键都调它）。
 
         串口/键盘共用入口；material_track 命令重臂新周期——同色重发
         为软重臂（清低速证据/测速基线/区域选择，保留 motion_confirmed，
         乙路线：盘停后重发 ≈0.4s 重攒证据即可 READY）；换色或从其他模式
-        进入为全清重臂（先见运动重新要求）。"""
+        进入为全清重臂（先见运动重新要求）。report_format 由串口命令选择，
+        与模式切换一同更新，省略时使用旧协议。"""
         with self._lock:
             mode_str = self._normalize(mode_str)
             base = mode_str.split()[0]
-            if self.active_mode == mode_str and base != 'material_track':
-                # STM32 每300ms重发 06；扫码中只忽略，保留相机、解码及发送状态。
-                if base != 'qr' and self.qr_preview:
-                    self._set_qr_preview(False)
-                return
-            # 在别的模式里按 j 开着扫码相机预览：切模式前先关掉预览
-            if self.qr_preview:
-                self._set_qr_preview(False)
-            old = self.active_mode
-            old_parts, new_parts = old.split(), mode_str.split()
-            # rearm：物料模式下又收到同一个颜色的追踪命令。这不算换模式，
-            # 只是重新开始一个抓取周期
-            rearm = (base == 'material_track'
-                     and old_parts[0] == 'material_track'
-                     and len(old_parts) == 2
-                     and old_parts[1] == new_parts[1])
-            # 顺序不能变：先停旧模式，再改 active_mode，再通知发送线程，
-            # 最后启动新模式
-            old_worker = self.workers.get(old.split()[0])
-            if old_worker is not None:
-                old_worker.stop_mode()
-            self.active_mode = mode_str
-            if self.publisher is not None:
-                self.publisher.on_mode_changed()
-            self._activate(mode_str, preserve_motion=rearm)
-            if base in self.workers:
-                print(f'[mode] {old} -> {mode_str}（工作线程已启动）')
-            elif base == 'raw':
-                print(f'[mode] {old} -> raw（相机画面，全部识别停止）')
-            else:
-                print(f'[mode] {old} -> {mode_str}（该模式尚未实现，'
-                      f'视觉处理停止，等待后续命令）')
+            if self.qr_locked:
+                if base == 'qr':
+                    if from_serial and self.publisher is not None:
+                        self.publisher.request_qr_retry()
+                    return
+                if from_serial and self.publisher is not None:
+                    self.publisher.confirm_qr_delivery()
+            self._switch_mode_locked(mode_str, report_format)
+
+    def _complete_qr_locked(self):
+        """由发布线程在持有模式锁时完成扫码。"""
+        self.qr_locked = True
+        self._switch_mode_locked('raw', MATERIAL_REPORT_LEGACY)
+        print('[qr] 本轮扫码完成，锁定 cam2，恢复 cam1')
+
+    def _switch_mode_locked(self, mode_str, report_format):
+        base = mode_str.split()[0]
+        if self.qr_preview:
+            self._set_qr_preview(False)
+        old = self.active_mode
+        if old == mode_str and base != 'material_track':
+            return  # 扫码中重复 06 保留相机、解码及发送状态
+        rearm = base == 'material_track' and old == mode_str
+        old_worker = self.workers.get(old.split()[0])
+        if old_worker is not None:
+            old_worker.stop_mode()
+        self.active_mode = mode_str
+        self.material_report_format = report_format
+        if self.publisher is not None:
+            self.publisher.on_mode_changed()
+        self._activate(mode_str, preserve_motion=rearm)
+        if base in self.workers:
+            print(f'[mode] {old} -> {mode_str}（工作线程已启动）')
+        elif base == 'raw':
+            print(f'[mode] {old} -> raw（相机画面，全部识别停止）')
+        else:
+            print(f'[mode] {old} -> {mode_str}（该模式尚未实现，'
+                  f'视觉处理停止，等待后续命令）')
 
     def _set_qr_preview(self, enabled):
         """开或关扫码相机预览（窗口按 j）。开的时候清掉缓存的画面，免得闪一下
@@ -1322,8 +1406,23 @@ class ModeManager:
     def toggle_qr_preview(self):
         """窗口按 j 调这里：切换扫码相机预览。已经在 qr 模式时不响应。"""
         with self._lock:
-            if self.active_mode != 'qr':
+            if not self.qr_locked and self.active_mode != 'qr':
                 self._set_qr_preview(not self.qr_preview)
+
+    def toggle_scan(self, previous_mode):
+        """处理 s 键，模式查询和切换由同一把锁保护。"""
+        with self._lock:
+            if self.qr_locked:
+                return None
+            if self.active_mode == 'qr':
+                target = previous_mode or 'raw'
+                print(f'[按键] 退出扫码模式 -> {target}')
+                self._switch_mode_locked(target, MATERIAL_REPORT_LEGACY)
+                return None
+            previous_mode = self.active_mode
+            self._switch_mode_locked('qr', MATERIAL_REPORT_LEGACY)
+            print(f'[按键] 进入扫码模式（再按 s 返回 {previous_mode}）')
+            return previous_mode
 
     def camera_role(self):
         """现在该由哪台相机出图：'qr'（qr 模式，或预览中）或 'main'（识别
@@ -1380,7 +1479,7 @@ class FrameDispatcher(threading.Thread):
                     wanted = self.manager.camera_role()
                 # 需要的相机和现在开着的不一样：先关旧的。close() 返回 False
                 # 表示还没关利索，等 50 毫秒再看，绝不在这时去开新的
-                if cam is not None and (role != wanted or waiting_close):
+                if cam is not None and (role != wanted or waiting_close or cam.needs_reopen):
                     with self.lock:
                         self.latest_frame = None
                     if cam.close() is False:
@@ -1404,16 +1503,23 @@ class FrameDispatcher(threading.Thread):
                         continue
                     retry_role, retry_at = wanted, now + 1.0
                     spec, *settings = self.specs[wanted]
-                    device, _ = resolve_camera(spec)
                     try:
-                        cam = Camera(device, *settings)
+                        camera_name = 'cam1' if wanted == 'main' else 'cam2'
+                        device, identity = _resolve_capture(spec, camera_name)
+                        with self.manager._lock:
+                            if wanted != self.manager.camera_role():
+                                continue
+                        cam = Camera(device, *settings, auto_reopen=False,
+                                     validate_open=partial(_validate_capture,
+                                                           expected=identity))
                     except (RuntimeError, cv2.error, OSError) as exc:
                         if now >= next_warn:
                             next_warn = now + 5.0
                             print(f'[camera][等待] {wanted}: {exc}')
                         continue
                     role = wanted
-                    print(f'[camera] {role} 已打开: {device}')
+                    vid, pid = identity.usb_id
+                    print(f'[camera] {role} 已打开: {device} {identity.product} {vid}:{pid}')
                     continue  # 不给已经切走的模式投递画面。
 
                 # 取相机的最新一帧；没有新帧就等 5 毫秒
@@ -1596,15 +1702,7 @@ def handle_scan_key(key, manager, prev_mode):
     """
     if key != ord('s'):
         return False, prev_mode
-    if manager.active_mode.split()[0] == 'qr':
-        target = prev_mode or 'raw'
-        print(f'[按键] 退出扫码模式 -> {target}')
-        manager.request_mode(target)
-        return True, None
-    prev = manager.active_mode
-    print(f'[按键] 进入扫码模式（再按 s 返回 {prev}）')
-    manager.request_mode('qr')
-    return True, prev
+    return True, manager.toggle_scan(prev_mode)
 
 
 def parse_args():
@@ -1622,15 +1720,15 @@ def parse_args():
     p = argparse.ArgumentParser(
         description='单进程多模式视觉主程序（无 ROS2）：圆环/物料/转盘')
     p.add_argument('--device', default='cam1',
-                   help='识别主相机（默认 cam1 = HJ USB 2.0；0~5 全部识别'
-                        '模式用它。按 USB ID 解析，也可直接写 /dev/videoN）')
+                   help='识别主相机 cam1（HJ USB 2.0，模式 0~5）。'
+                        '可优先指定路径，打开前后校验 USB ID')
     p.add_argument('--qr-device', default='cam2',
-                   help='扫码专用相机（默认 cam2 = UNIQUESKY；结果经 0x19'
-                        '发送。按 USB ID 解析，也可直接写 /dev/videoN）')
+                   help='扫码相机 cam2（UNIQUESKY）。可优先指定路径，'
+                        '首帧 0x19 完整写出后锁定至进程退出')
     p.add_argument('--qr-confirm', type=int, default=1,
                    help='同一任务码连续识别 N 次才算一次扫码（默认 1=解出即发）')
     p.add_argument('--qr-repeat', type=int, default=0,
-                   help='每次扫码后额外重发次数（默认 0=扫到一次只发一次）')
+                   help='首帧写出后额外重发次数（默认 0），STM32 切到下一模式后停发')
     p.add_argument('--qr-zoom', action='store_true',
                    help='开启“放大 2 倍”补救检测（本机约 1s/次，默认关）')
     p.add_argument('--calib', default='/home/sunrise/logistics_vision_data/'
@@ -1683,18 +1781,18 @@ def main():
     # 调整方向见 ring_hough_standalone.py 的 RingDetector.__init__，速查：
     #   param2  票数阈值 60：检不到圆 → 调小；假圆多 → 调大
     #   param1  Canny 高阈值 210：环线很淡、检不到 → 调小
-    #   min_r / max_r  圆的半径范围 20~60 像素：相机高度变了要改
+    #   min_r / max_r  圆的半径范围 28~90 像素：相机高度变了要改
     #   min_dist  60：同一组同心环里只留得票最高的一个圆（所以另加了精修）
     #   coverage  覆盖率门槛 0.7：有边缘的扇区要占七成才算真圆
     #   scale 1.0 不缩放；roi False 不锁局部区域
     det_args = argparse.Namespace(
         scale=1.0, roi=False, roi_full_scan_interval=15,
-        min_dist=60.0, min_r=20, max_r=60, dp=1.0,
+        min_dist=60.0, min_r=28, max_r=90, dp=1.0,
         param1=210.0, param2=60.0, no_verify=False, coverage=0.7,
         merge_dist=20.0)
 
-    device_path, device_desc = resolve_camera(args.device)
-    qr_path, qr_desc = resolve_camera(args.qr_device)
+    device_path, device_desc = resolve_camera(args.device, 'cam1')
+    qr_path, qr_desc = resolve_camera(args.qr_device, 'cam2')
     print(f'[camera] 识别相机 {args.device} -> {device_path}（{device_desc}）')
     print(f'[camera] 扫码相机 {args.qr_device} -> {qr_path}（{qr_desc}）')
 
@@ -1703,7 +1801,7 @@ def main():
                                  refine=not args.no_refine)
     turntable_worker = TurntableWorker(und)
     stacked_worker = StackedModeWorker(und, refine=not args.no_refine)
-    qr_worker = QrScanner(confirm=args.qr_confirm, zoom=args.qr_zoom)
+    qr_worker = QrScanner(confirm=args.qr_confirm, zoom=args.qr_zoom, single_result=True)
     qr_worker.start()
     # ModeManager 与 VisionPublisher 互相引用：先建 Manager（publisher 占位），
     # 再建 Publisher 并回填——request_mode 只在两者就绪后才可能被调用
@@ -1731,7 +1829,7 @@ def main():
     if not args.no_serial:
         # 串口线程收到模式命令 → 通过这个回调交给模式管理器去切模式
         serial_link = SerialLink(args.serial, args.baudrate,
-                                 on_mode=lambda s: manager.request_mode(s))
+                                 on_mode=manager.request_serial_mode)
         publisher.link = serial_link
 
     if serial_link is not None:

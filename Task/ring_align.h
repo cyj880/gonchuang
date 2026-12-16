@@ -17,6 +17,8 @@ void RingAlign_ResetYawSign(void); /* 使用 OP3/FF 实测有效方向：正Yaw�
 void RingAlign_Update(const RDK_RingResult *result, uint32_t now_ms, RingAlignMotion *out);
 uint8_t RingAlign_Command(uint8_t op, int8_t value, const RDK_RingResult *result, uint32_t now_ms);
 uint8_t RingAlign_Done(void);
+uint8_t RingAlign_CoarseReached(void); /* 模式0粗对位到位(XY<=10px且yaw<=2°), 等主控下放丝杆 */
+void RingAlign_EnterFine(void);        /* 主控下放丝杆完成后调用: 进入精对位 */
 const char *RingAlign_State(void);
 uint8_t RingAlign_TestYaw(int16_t *before, int16_t *after); /* after valid only when returning 1 */
 

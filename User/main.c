@@ -35,13 +35,23 @@ const float g_straight_speed_scale = STRAIGHT_SPEED_SCALE;
    当前角度越大夹得越紧：夹紧力度不足可适当增大，松不开可适当减小松开角度。
    放料到位后先稳定等待800ms，直接到松开角度并等400ms。 */
    
-#define PLACE_CLAW_CLOSE_DEG   99.0f  /* 夹紧输出角：粗加工/暂存放料及取回共用(2026-12-1
-0, 原102.0) */
+#define PLACE_CLAW_CLOSE_DEG   103.0f  /* 夹紧输出角：粗加工/暂存放料及取回共用(2026-12-15, 原100.0) */
 #define PLACE_CLAW_OPEN_DEG    35.0f  /* 松开输出角：粗加工/暂存放料及取回共用，原料区独立 */
 
 /* 导出给motor_task.c使用，只需修改上方两个#define。 */
 const float g_place_claw_close_deg = PLACE_CLAW_CLOSE_DEG;
 const float g_place_claw_open_deg  = PLACE_CLAW_OPEN_DEG;
+
+/* ---- 路线扫码开关（2026-12-16 04:10 从 motor_task.h 挪到此处）----
+   1 = 启用扫码：到扫码区自动创建UART8转发任务并低速找码(300000脉冲≈458mm内)，
+       扫到码即停车、任务码上屏、鸣笛后继续；
+   0 = 到扫码区直接续走，任务码用开机默认或手动注入，取回站按已扫码处理。
+   修改后重新编译烧录。 */
+#define ROUTE_QR_SCAN_ENABLE  1
+const uint8_t g_route_qr_scan_enable = ROUTE_QR_SCAN_ENABLE;
+
+/* 原料区：0 每块重新识别，1 同一帧最多连抓任务码中相邻的两块。两种模式均用 RDK 三区报告。 */
+uint8_t Raw_Grab_Mode = 1;
 
 /* 陀螺仪选择：0=HWT101（当前选择，115200，使用上位机已配置的100Hz）；
    1=轮趣FDILink（921600，保留原模块输出设置）。修改后重新编译并上电生效。
@@ -243,7 +253,7 @@ int main(void)
     startup_create_task(LCD_Task, "LCD", 1024, 1);     /* TFT显示 */
 //    UART8_ReportTask 不在此创建：由 MotorTask 在到扫码区开始找码时动态创建
 //    (qr_report_handle)，之后全程保留1s轮询转发任务码/状态行——开关见
-//    motor_task.h 的 MOTOR_ROUTE_QR_SCAN_ENABLE（当前=1，到扫码区自动创建）。
+//    main.c 的 ROUTE_QR_SCAN_ENABLE / g_route_qr_scan_enable（当前=1，到扫码区自动创建）。
 
     LCD_ShowString(0, 72, "Starting RTOS...", LCD_6X8);
     vTaskStartScheduler();

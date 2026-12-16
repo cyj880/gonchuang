@@ -51,17 +51,17 @@ void RDK_Center_SendTurntable(void); /*AA55模式4：转盘识别，首个圆心
 void RDK_Center_SendIdle(void);      /*AA55模式0：退出识别，显示相机画面*/
 void RDK_Center_SendAllMaterials(void); /*AA55模式2：全物料识别（尚未接入流程）*/
 void RDK_Center_SendStackDetect(void);  /*AA55模式5：码垛识别（第二轮暂存/1D通过RDK_Stack_Start启用接收）*/
-enum { RDK_GRAB_STATE_READY = 5 };
 enum { RDK_GRAB_REGION_NONE, RDK_GRAB_REGION_NEAR, RDK_GRAB_REGION_LEFT, RDK_GRAB_REGION_RIGHT };
 typedef struct
 {
-    uint8_t state, color, region; /* 新版0x11 LEN=3；1中下/2左上/3右上 */
+    uint8_t left, right, center; /* 0x1A 线序：左上、右上、中下。0 空，1~6 颜色，FF 歧义。 */
 } RDK_GrabReport;
 void RDK_GrabArmEnable(uint8_t enable, uint8_t expected_color); /* enable=1时颜色须1~6；关闭传0,0 */
-uint8_t RDK_GrabTakeReport(RDK_GrabReport *out); /* 读清；首个匹配READY不被后续帧覆盖 */
-void RDK_GrabPeek(uint8_t *ack_seen, RDK_GrabReport *out); /* 只读；无报告state=0xFF */
+uint8_t RDK_GrabRegionFor(const RDK_GrabReport *report, uint8_t color); /* 缺失或重复返回0 */
+uint8_t RDK_GrabTakeReport(RDK_GrabReport *out); /* 取首个匹配快照并关闭通道，返回目标区域，0=等待 */
+uint8_t RDK_GrabPeek(uint8_t *ack_seen, RDK_GrabReport *out); /* LCD 只读，返回是否收到三区报告 */
 uint8_t RDK_GrabActive(void);               /*夹取接收通道是否打开*/
-uint8_t RDK_Center_SendGrabColor(uint8_t color); /*AA55 10 02 03 COLOR：第一件夹取颜色1~6，非法返回0*/
+uint8_t RDK_Center_SendGrabColor(uint8_t color); /* AA55 10 03 03 COLOR 01，非法颜色返回0 */
 #define RDK_QR_DIGITS 12u
 void RDK_Qr_Start(void); /* 模式06，开启接收后立即发送，未收到有效结果则每300ms重发。 */
 void RDK_Qr_Stop(void); /* 关闭扫码会话并切回模式0 */

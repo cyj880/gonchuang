@@ -29,6 +29,7 @@ class IdentityUndistorter:
 
 class FakeCamera:
     real_w, real_h = 640, 480
+    needs_reopen = False
 
     def __init__(self, *args):
         self.frames = deque()
@@ -48,6 +49,10 @@ class FakeCamera:
 
     def close(self):
         self.closed = True
+
+
+def resolve_camera_for_test(spec, camera_name):
+    return spec, main.CaptureIdentity(main.CAMERA_IDS[camera_name], spec, spec, '1', ())
 
 
 def six_colors():
@@ -85,6 +90,7 @@ class MaterialIntegrationTests(unittest.TestCase):
         self.frame = six_colors()
         self.und = IdentityUndistorter()
         self.workers = []
+        self.source_ns = 0
 
     def tearDown(self):
         for worker in self.workers:
@@ -99,7 +105,9 @@ class MaterialIntegrationTests(unittest.TestCase):
         return worker
 
     def process(self, worker, frame=None):
-        source = time.monotonic_ns()
+        # 模拟 10 Hz 连续来帧，避免本地处理速度改变测速输入。
+        self.source_ns += 100_000_000
+        source = self.source_ns
         worker.submit(self.frame if frame is None else frame, source)
         wait_for(lambda: worker.latest_source_ns == source)
         with worker.lock:
@@ -142,6 +150,28 @@ class MaterialIntegrationTests(unittest.TestCase):
         self.assertEqual(len(result['ambiguous']), 1)
         self.assertIsNone(result['target'])
         self.assertEqual(result['status'], 'LOST')
+
+    def test_region_colors_include_other_colors_and_report_ambiguity(self):
+        worker = self.worker(track=True)
+        worker.start_mode(color=3)
+        left = blob(1, center=(180, 160))
+        right = blob(4, center=(460, 160))
+        outside = blob(3, center=(320, 220))
+        bottom = blob(5, center=(320, 360))
+        ambiguous = replace(right, color_id=6, name='light_blue')
+        second_left = blob(1, center=(230, 160))
+        cases = (
+            ([left, right, outside], (1, 4, 0)),
+            ([left, right, outside, bottom], (1, 4, 5)),
+            ([left, second_left, right, ambiguous, outside, bottom], (255, 255, 5)),
+        )
+        for blobs, expected in cases:
+            with self.subTest(region_colors=expected):
+                with patch.object(material, 'find_material_blobs', return_value=blobs):
+                    result = self.process(worker)
+                self.assertEqual(result['region_colors'], expected)
+                self.assertEqual(result['materials'], [outside])
+                self.assertEqual(result['target'], outside)
 
     def test_region_priority_and_multi_invalid(self):
         # 三区选择（优先级 1>2>3）：区内唯一→目标=区内那个并上报区号；
@@ -301,7 +331,9 @@ class MaterialIntegrationTests(unittest.TestCase):
         dispatcher = main.FrameDispatcher(manager, 'main', 'qr')
         publisher.start()
         camera_mock = patch.object(main, 'Camera', return_value=cam)
+        resolver_mock = patch.object(main, '_resolve_capture', resolve_camera_for_test)
         camera_mock.start()
+        resolver_mock.start()
         dispatcher.start()
         try:
             for mode, color in ((main.MATERIAL_ALL, None), (main.MATERIAL_TRACK, 3),
@@ -360,6 +392,7 @@ class MaterialIntegrationTests(unittest.TestCase):
             dispatcher.stop()
             publisher.stop()
             camera_mock.stop()
+            resolver_mock.stop()
         self.assertTrue(cam.closed)
         self.assertFalse(dispatcher.is_alive())
         self.assertFalse(publisher.is_alive())
@@ -392,6 +425,7 @@ class MaterialIntegrationTests(unittest.TestCase):
 
         with patch.object(main, 'parse_args', return_value=args), \
                 patch.object(main, 'Camera', return_value=cam), \
+                patch.object(main, '_resolve_capture', resolve_camera_for_test), \
                 patch.object(main, 'Undistorter', return_value=self.und), \
                 patch.object(main, 'handle_key', side_effect=key_handler), \
                 patch('signal.signal'), \

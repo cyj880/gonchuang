@@ -18,7 +18,7 @@
 #define RDK_STACK_CMD   0x14u        /* RDK→STM32: 码垛单中心点(LEN固定7) */
 #define RDK_RING_RESULT 0x12u
 #define RDK_RING_IDENTIFIED 0x13u
-#define RDK_GRAB_CMD    0x11u       /* RDK→STM32: 物料状态帧 LEN=3(STATE,COLOR,REGION), 停稳期间10Hz持续 */
+#define RDK_GRAB_CMD    0x1Au       /* USART3 三区颜色报告，与 UART7 手动抓取命令独立 */
 #define RDK_GRAB_ACK_CMD 0x18u      /* RDK→STM32: 追踪命令应答 ACK(LEN=1 COLOR), 与UART7 0x18舵机帧同号不同串口 */
 #define RDK_PARTIAL_TIMEOUT_MS 50u
 #define RDK_QR_RETRY_MS 300u
@@ -40,13 +40,12 @@ static volatile uint32_t rdk_errors;
 static volatile uint32_t rdk_overruns;
 static volatile uint8_t rdk_ring_enabled;
 static volatile uint8_t rdk_stack_enabled;
-static volatile uint8_t rdk_grab_arm_enabled; /* 1=允许接收物料状态帧0x11与追踪ACK 0x18 */
-static volatile uint8_t rdk_grab_report;      /* 收到0x11状态帧, 由MotorTask取走(读清) */
-static RDK_GrabReport rdk_grab_result; /* ISR写，任务临界区内读取；首个匹配READY后冻结 */
+static volatile uint8_t rdk_grab_arm_enabled;
+static volatile uint8_t rdk_grab_report; /* 区分尚无报告和三区全空 */
+static RDK_GrabReport rdk_grab_result; /* 首个当前颜色唯一的快照冻结到任务取走 */
 static volatile uint8_t rdk_grab_expected_color;
-static volatile uint8_t rdk_grab_latched;
-static volatile uint8_t rdk_grab_ack;         /* 收到0x18追踪命令应答, 由MotorTask取走(读清) */
-static volatile uint8_t rdk_grab_ack_color;   /* ACK里的颜色 1~6 */
+static volatile uint8_t rdk_grab_latched; /* 0 等待，1~3 已锁存的当前目标区域 */
+static volatile uint8_t rdk_grab_ack;
 static RDK_RingResult ring_result;
 static RDK_StackResult stack_result; /*同ring_result: 临界区/ISR内访问, 非volatile*/
 static TickType_t ring_last_tick;
@@ -200,6 +199,21 @@ static void rdk_rx_drop(uint8_t count)
     memmove(rx_buf, rx_buf + count, rx_index);
 }
 
+uint8_t RDK_GrabRegionFor(const RDK_GrabReport *report, uint8_t color)
+{
+    if (color < 1u || color > 6u) return RDK_GRAB_REGION_NONE;
+    if ((report->left == color) + (report->right == color) + (report->center == color) != 1)
+        return RDK_GRAB_REGION_NONE;
+    if (report->left == color) return RDK_GRAB_REGION_LEFT;
+    if (report->right == color) return RDK_GRAB_REGION_RIGHT;
+    return RDK_GRAB_REGION_NEAR;
+}
+
+static uint8_t grab_color_valid(uint8_t value)
+{
+    return value <= 6u || value == 0xFFu;
+}
+
 static void rdk_rx_byte(uint8_t byte, TickType_t now)
 {
     if (!rdk_enabled && !rdk_ring_enabled &&
@@ -279,8 +293,7 @@ static void rdk_rx_byte(uint8_t byte, TickType_t now)
         }
         else if (rdk_grab_arm_enabled && rx_buf[0] == 0xAAu)
         {
-            /* 新版三区报告：AA55 11 03 STATE COLOR REGION CK 0D0A，10字节。
-               仅接收LEN=3；0x18 LEN=1颜色ACK仍为诊断，不锁存区域。 */
+            /* 0x1A 不带请求序号，仅接受本次颜色 ACK 之后的完整快照。 */
             if (rx_index < 3) return;
             if (rx_buf[1] != 0x55u ||
                 (rx_buf[2] != RDK_GRAB_CMD && rx_buf[2] != RDK_GRAB_ACK_CMD))
@@ -295,8 +308,8 @@ static void rdk_rx_byte(uint8_t byte, TickType_t now)
                     continue;
                 }
                 if (rx_index < 10) return;
-                if (rx_buf[4] > 6u || rx_buf[5] < 1u || rx_buf[5] > 6u ||
-                    rx_buf[6] > RDK_GRAB_REGION_RIGHT ||
+                if (!grab_color_valid(rx_buf[4]) || !grab_color_valid(rx_buf[5]) ||
+                    !grab_color_valid(rx_buf[6]) ||
                     rx_buf[7] != (uint8_t)(RDK_GRAB_CMD + 0x03u + rx_buf[4] + rx_buf[5] + rx_buf[6]) ||
                     rx_buf[8] != 0x0Du || rx_buf[9] != 0x0Au)
                 {
@@ -304,16 +317,13 @@ static void rdk_rx_byte(uint8_t byte, TickType_t now)
                     rdk_rx_drop(1);
                     continue;
                 }
-                if (!rdk_grab_latched)
+                if (rdk_grab_ack && !rdk_grab_latched)
                 {
-                    rdk_grab_result.state = rx_buf[4];
-                    rdk_grab_result.color = rx_buf[5];
-                    rdk_grab_result.region = rx_buf[6];
-                    if (rx_buf[4] == RDK_GRAB_STATE_READY &&
-                        rx_buf[5] == rdk_grab_expected_color &&
-                        rx_buf[6] >= RDK_GRAB_REGION_NEAR)
-                        rdk_grab_latched = 1; /* 首个匹配READY冻结；读清不重新解锁。 */
-                    rdk_grab_report = 1; /* 结构字段写完后发布。 */
+                    rdk_grab_result.left = rx_buf[4];
+                    rdk_grab_result.right = rx_buf[5];
+                    rdk_grab_result.center = rx_buf[6];
+                    rdk_grab_report = 1;
+                    rdk_grab_latched = RDK_GrabRegionFor(&rdk_grab_result, rdk_grab_expected_color);
                 }
                 rdk_valid_frames++;
                 rdk_rx_drop(10);
@@ -330,8 +340,7 @@ static void rdk_rx_byte(uint8_t byte, TickType_t now)
                 rdk_rx_drop(1);
                 continue;
             }
-            rdk_grab_ack_color = rx_buf[4];
-            rdk_grab_ack = 1;
+            if (rx_buf[4] == rdk_grab_expected_color) rdk_grab_ack = 1;
             rdk_valid_frames++;
             rdk_rx_drop(8);
         }
@@ -551,36 +560,34 @@ void RDK_GrabArmEnable(uint8_t enable, uint8_t expected_color)
     rdk_grab_report = rdk_grab_latched = 0;
     memset(&rdk_grab_result, 0, sizeof(rdk_grab_result));
     rdk_grab_ack = 0;
-    rdk_grab_ack_color = 0;
     rx_index = 0; /* 每块/06均清半帧，不能将上一块尾部拼入新报告。 */
     taskEXIT_CRITICAL();
 }
 
-/* 读清报告标志，首个匹配READY的冻结状态保持到关闭或下一次开启。 */
 uint8_t RDK_GrabTakeReport(RDK_GrabReport *out)
 {
-    uint8_t got;
+    uint8_t region;
     if (!out) return 0;
     taskENTER_CRITICAL();
-    got = rdk_grab_report;
-    if (got)
+    region = rdk_grab_latched;
+    if (region)
     {
         *out = rdk_grab_result;
-        rdk_grab_report = 0;
+        RDK_GrabArmEnable(0, 0);
     }
     taskEXIT_CRITICAL();
-    return got;
+    return region;
 }
 
-/* 无报告时state=0xFF；诊断读取不消费报告、不解锁首帧。 */
-void RDK_GrabPeek(uint8_t *ack_seen, RDK_GrabReport *out)
+uint8_t RDK_GrabPeek(uint8_t *ack_seen, RDK_GrabReport *out)
 {
-    if (!ack_seen || !out) return;
+    uint8_t seen;
     taskENTER_CRITICAL();
-    *ack_seen = rdk_grab_ack_color ? 1u : 0u;
+    seen = rdk_grab_report;
+    *ack_seen = rdk_grab_ack;
     *out = rdk_grab_result;
-    if (!out->color) out->state = 0xFFu;
     taskEXIT_CRITICAL();
+    return seen;
 }
 
 /* 夹取接收通道是否打开(LCD诊断/RAW行显示条件)。 */
@@ -603,9 +610,7 @@ void RDK_Center_SendIdle(void)
     rdk_send_mode(RDK_MODE_RAW);
 }
 
-/* AA 55 10 02 03 COLOR CHECK 0D 0A: 原料区对位完成后下发第一件夹取物料颜色
-   (与RDK端物料追踪指令对齐)。COLOR: 红1黄2蓝3绿4黑5浅蓝6;
-   CHECK=(0x10+0x02+0x03+COLOR)&0xFF，如红色=0x16。颜色非法不发。 */
+/* 模式3，FORMAT=1 请求三区颜色。例如红色 AA 55 10 03 03 01 01 18 0D 0A。 */
 uint8_t RDK_Center_SendGrabColor(uint8_t color)
 {
     if (color < 1u || color > 6u) return 0;
@@ -614,10 +619,11 @@ uint8_t RDK_Center_SendGrabColor(uint8_t color)
     rdk_tx_byte(0xAAu);
     rdk_tx_byte(0x55u);
     rdk_tx_byte(RDK_MODE_CMD);
-    rdk_tx_byte(0x02u);
+    rdk_tx_byte(0x03u);
     rdk_tx_byte(0x03u);
     rdk_tx_byte(color);
-    rdk_tx_byte((uint8_t)(RDK_MODE_CMD + 0x02u + 0x03u + color));
+    rdk_tx_byte(0x01u);
+    rdk_tx_byte((uint8_t)(RDK_MODE_CMD + 0x03u + 0x03u + color + 0x01u));
     rdk_tx_byte(0x0Du);
     rdk_tx_byte(0x0Au);
     return 1;

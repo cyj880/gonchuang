@@ -7,16 +7,15 @@
 #define ARM_ZDT_ADDR        7u     /* 与步进电机1～6共用CAN2 */
 #define ARM_ZDT_MAX_PUL     4300u
 #define ARM_ZDT_DIR         0u     /* 绝对正行程方向：0=CW，1=CCW；现场确认 */
-#define ARM_ZDT_SPEED_RPM   240u   /* 电机端转速(2026-12-04, 120→240; 原值注释为调试初值) */
-#define ARM_ZDT_ACC         210u   /* (2026-12-11, 200→210: 取回对环/回槽提速) */
+#define ARM_ZDT_SPEED_RPM   300u   /* 电机端转速(2026-12-16 03:11, 240→300) */
+#define ARM_ZDT_ACC         220u   /* (2026-12-16 03:11, 210→220) */
 /* 到位等待上限(2026-12-05)：自本次下发起满1秒即放行，与丝杆/同步带一致；不停止电机。
    原 ARM_ZDT_TIMEOUT_MS 5000：5秒未到位(或堵转标志/掉线)即报RM故障停车蜂鸣。 */
 #define ARM_ZDT_WAIT_LIMIT_MS  1000u
 
 /* 按旧角度0～650°线性映射到0～4300脉冲（四舍五入），实测后直接改表。
  * 左上、右上已分别标定。同步带/丝杆/舵机不参与此换算。 */
-#define ARM_RAW_PRE_PUL           2800u /* 旧423°：原料区进站预定位(2026-11-27, 原3010/455°) */
-#define ARM_RAW_READY_PUL         2700u /* 旧408°：对位后及前两块返回(2026-12-11, 原2812) */
+#define ARM_RAW_READY_PUL         2100u /* 原料区进站、对位后及回识别位共用(2026-12-16 16:02, 2700→2100) */
 #define ARM_RAW_CENTER_PUL        1191u /* 旧180°：中下物料 */
 #define ARM_RAW_LEFT_PUL          4200u /* 旧620°：左上物料(2026-12-11, 原4100) */
 #define ARM_RAW_RIGHT_PUL         4150u /* 旧612°：右上物料(2026-12-11, 原4050) */
@@ -27,9 +26,9 @@
 #define ARM_RING_PRE_PUL          1257u /* 旧190°：圆环站视觉预定位 */
 #define ARM_ROUGH_HOME_PUL          99u /* 旧15°：粗加工取料/取回收臂 */
 #define ARM_STORAGE_HOME_PUL       119u /* 旧18°：暂存取料/取回收臂 */
-#define ARM_RING_1_PUL            2410u /* 环1(2026-12-08实车, 配带5370) */
-#define ARM_RING_2_PUL            1545u /* 环2(2026-12-11, 原1540, 配带7090) */
-#define ARM_RING_3_PUL            2490u /* 环3(2026-12-08 23:53实车复标, 配带8800; 原2505) */
+#define ARM_RING_1_PUL            2410u /* 环1(2026-12-08实车, 配带5345) */
+#define ARM_RING_2_PUL            1545u /* 环2(2026-12-11, 原1540, 配带7035) */
+#define ARM_RING_3_PUL            2440u /* 环3(2026-12-15 18:42, 原2490, 配带8745) */
 
 /* 上电碰撞回零(2026-12-05)：与丝杆/同步带共用Zdt_HomeProfile，main.c在调度器启动前调用。
    向坐标减小方向(3000→0)撞机械限位，完成后把停留位置清零。 */

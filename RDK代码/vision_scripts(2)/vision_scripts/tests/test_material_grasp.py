@@ -13,7 +13,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import cv2
 import numpy as np
@@ -344,6 +344,84 @@ class WireTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 main.encode_material_track_ack(color)
 
+    def test_region_colors_frame_bytes(self):
+        self.assertEqual(main.encode_material_region_colors((1, 4, 0)),
+                         bytes.fromhex('AA 55 1A 03 01 04 00 22 0D 0A'))
+        self.assertEqual(main.encode_material_region_colors((255, 0, 6)),
+                         bytes.fromhex('AA 55 1A 03 FF 00 06 22 0D 0A'))
+        for colors_in_frame in ((0, 0), (0, 0, 7), (0, 0, 0, 0)):
+            with self.assertRaises(ValueError):
+                main.encode_material_region_colors(colors_in_frame)
+
+    @patch.object(main.time, 'monotonic_ns', time.perf_counter_ns)
+    def test_serial_selects_one_report_format_per_cycle(self):
+        worker = Mock(generation=1, lock=threading.Lock(), latest={}, latest_source_ns=0,
+                      grasp_params=grasp.GraspParams())
+        workers = {'material_track': worker}
+        manager = main.ModeManager('raw', workers, None, True)
+        link = main.SerialLink('unused', 115200, manager.request_mode)
+        link._handle = Mock(in_waiting=64)
+        link.send = Mock(return_value=True)
+        publisher = main.VisionPublisher(link, workers, manager)
+        manager.publisher = publisher
+        legacy = main.encode_mode(main.MATERIAL_TRACK, 3)
+        regions = main.encode_mode(main.MATERIAL_TRACK, 3, report_format=1)
+        explicit_legacy = main.encode_mode(main.MATERIAL_TRACK, 3, report_format=0)
+        invalid = main.encode_frame(main.COMMAND, bytes((3, 3, 2)))
+        self.assertEqual(regions, bytes.fromhex('AA 55 10 03 03 03 01 1A 0D 0A'))
+        ack = main.encode_material_track_ack(3)
+        legacy_result = main.encode_material_state_frame(grasp.STATE_OUT_OF_REGION, 3)
+        regions_result = main.encode_material_region_colors((1, 4, 0))
+
+        def publish():
+            publisher._next_material_tx = 0
+            publisher._publish_material()
+
+        for request, result in ((legacy, legacy_result), (regions, regions_result),
+                                (explicit_legacy, legacy_result), (regions, regions_result),
+                                (legacy, legacy_result)):
+            with self.subTest(request=request.hex()):
+                link.send.reset_mock()
+                link._handle.read.return_value = request
+                link._poll()
+                publish()  # 上一周期的结果时间戳早于当前请求，只能收到 ACK
+                self.assertEqual(link.send.call_args_list, [call(ack)])
+                worker.latest = dict(settled=True, track_color=3,
+                                     generation=worker.generation,
+                                     state=grasp.STATE_OUT_OF_REGION,
+                                     region_colors=(1, 4, 0))
+                worker.latest_source_ns = time.monotonic_ns()
+                publish()
+                publish()
+                self.assertEqual(link.send.call_args_list,
+                                 [call(ack), call(result), call(result)])
+        self.assertEqual(worker.start_mode.call_args_list,
+                         [call(color=3, preserve_motion=False)]
+                         + [call(color=3, preserve_motion=True)] * 4)
+
+        link.send.reset_mock()
+        link._handle.read.return_value = invalid
+        link._poll()
+        self.assertFalse(link.send.called)
+        self.assertEqual(worker.start_mode.call_count, 5)
+
+        link._handle.read.return_value = regions
+        link._poll()
+        link.send.reset_mock()
+        worker.latest_source_ns = time.monotonic_ns()
+        for state in (grasp.STATE_MOVING, grasp.STATE_NOT_VISIBLE):
+            worker.latest.update(state=state, settled=False)
+            publish()
+        worker.latest.update(state=grasp.STATE_OUT_OF_REGION, settled=True)
+        worker.latest_source_ns -= 400_000_000
+        publish()
+        self.assertFalse(link.send.called)
+
+        manager.request_mode('material_track 3')  # 窗口进入时回到旧协议
+        worker.latest_source_ns = time.monotonic_ns()
+        publish()
+        link.send.assert_called_once_with(legacy_result)
+
     def test_serial_link_acks_track_commands(self):
         # 每条追踪命令（含同色重复）回一帧 ACK；非追踪命令不回
         sent = []
@@ -475,6 +553,8 @@ class GraspWorkerTests(unittest.TestCase):
 
             def feed(frames):
                 for image in frames:
+                    # 实时发送测试仍需满足状态机的最小帧间隔。
+                    time.sleep(0.04)
                     source = time.monotonic_ns()
                     worker.submit(image, source)
                     deadline = time.monotonic() + 2
@@ -526,6 +606,19 @@ class GraspWorkerTests(unittest.TestCase):
                                  main.encode_material_state_frame(
                                      grasp.STATE_OUT_OF_REGION, 1,
                                      grasp.REGION_NONE))
+
+                manager.request_mode('material_track 1',
+                                     report_format=main.MATERIAL_REPORT_REGIONS)
+                handle.write.reset_mock()
+                # 同色切协议后保持静止，重新积累低速证据即可发三区颜色。
+                feed([material_image(center=(296, 100))] * 12)
+                deadline = time.monotonic() + 2
+                while handle.write.call_count < 2 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertGreaterEqual(handle.write.call_count, 2)
+                frame = main.encode_material_region_colors((0, 0, 0))
+                sent = list(handle.write.call_args_list)
+                self.assertEqual(sent, [call(frame)] * len(sent))
             finally:
                 publisher.stop()
                 worker.close()

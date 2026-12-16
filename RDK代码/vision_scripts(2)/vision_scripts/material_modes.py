@@ -95,11 +95,14 @@ import numpy as np
 
 from mode_worker import ModeWorker
 from material_grasp import (GraspMotionJudge, GraspParams, IMAGE_H, IMAGE_W,
-                            REGION_NONE, REGION_PRIORITY, STATE_NAMES,
+                            REGION_LEFT, REGION_NEAR, REGION_NONE, REGION_PRIORITY,
+                            REGION_RIGHT, STATE_NAMES,
                             STATE_MULTI, STATE_READY)
 from material_color_detect import (COLOR_NAMES, ColorConfigError,
                                    annotate_blobs, draw_debug_label, find_material_blobs,
                                    load_color_config)
+
+REGION_COLOR_AMBIGUOUS = 0xFF
 
 
 def bbox_iou(a, b):
@@ -169,6 +172,22 @@ def resolve_color_overlaps(blobs):
     # 排序让输出顺序稳定：先按颜色编号，再按质心从左到右、从上到下。
     accepted.sort(key=lambda b: (b.color_id, *b.center))
     return accepted, ambiguous
+
+
+def _region_colors(blobs, ambiguous, grasp_params):
+    """用全部颜色统计三个抓取区，按左上、右上、中下返回颜色字节。"""
+    colors = {}
+    for blob in blobs:
+        region = grasp_params.region_of(blob.center)
+        if region != REGION_NONE:
+            colors[region] = REGION_COLOR_AMBIGUOUS if region in colors else blob.color_id
+    for group in ambiguous:
+        for blob in group:
+            region = grasp_params.region_of(blob.center)
+            if region != REGION_NONE:
+                colors[region] = REGION_COLOR_AMBIGUOUS
+    return tuple(colors.get(region, 0)
+                 for region in (REGION_LEFT, REGION_RIGHT, REGION_NEAR))
 
 
 class MaterialModeWorker(ModeWorker):
@@ -434,6 +453,7 @@ class MaterialModeWorker(ModeWorker):
         grasp = {}
         if self.track:
             grasp = self._judge_result(target, report_region, multi, source_ns)
+            grasp['region_colors'] = _region_colors(blobs, ambiguous, self.grasp_params)
             self._draw_regions(canvas, highlight=grasp.get('region', 0))
         # 画面左侧的统计文字，每项是 (文字, 这一行的 y 坐标)。窗口最上面
         # 两行（y=24 的标题、y=50 的按键提示）是主程序 display_frame 画的，

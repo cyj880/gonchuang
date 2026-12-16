@@ -18,8 +18,7 @@
         ——随模式切换启停：进入 qr 模式开始扫码，切走立即停止并清缓存；
         程序退出时调 close()；
       - FrameDispatcher.run()：只把扫码相机的画面交给本模块的 submit()；
-      - VisionPublisher._publish_qr()：盯着 scan_id，变了就发一帧 0x19
-        （串口协议里“任务码”那一种帧）给 STM32；
+      - VisionPublisher._publish_qr()：读取首个确认的任务码，组帧发给 STM32；
       - display_frame()：取 latest_canvas 显示到窗口，取 latest 显示标题。
     它调用谁：只用 OpenCV（cv2）、numpy、正则表达式（re）和线程库
     （threading）；装了 pyzbar 就优先用 pyzbar 解码。
@@ -40,17 +39,14 @@
       - latest：字典，键 status / digits / text / generation。status 只有
         IDLE（没在扫码）、SCANNING（扫码中）、SENT（刚扫到一次）三种；
         digits 是 12 位数字串（如 '156123516231'），text 是码里的原文。
-      - scan_id：每发生一次“扫码事件”加一。发送线程靠它认出“新的一次”，
-        本模块自己不发串口。
+      - first_task：主程序启用单次扫码时保留首个确认码，直到进程退出。
+      - scan_id：每发生一次“扫码事件”加一，用于记录和测试。
       - latest_canvas：叠好绿框和提示文字的预览图。
       - last_error / error_count：解码出错的记录。
-    当前会话语义：
-      - 进入 qr 模式即开始扫码，每扫到一次任务码，主程序就发一次 0x19；
-      - 同一个码一直摆在画面里只算一次（不重复发）；离开画面超过
-        RELOCK_GAP_S（1s）再出现，算新的一次，会再发；
-      - 扫到另一个码立即算新的一次；
-      - 重复收到 06（active_mode 不变）不会重启，会话保持；
-      - 切走立即停止并清缓存，再进入重新识别；
+    扫码语义：
+      - 主程序启用 single_result，确认首码后只更新预览，等待结果发出；
+      - 独立使用时可以继续扫码。同一个码一直摆在画面里只算一次，
+        另一个码或离开画面超过 RELOCK_GAP_S（1s）的同一码算新的一次；
       - 画面上用绿框标出二维码位置（检测到后 0.6s 内保持，避免闪烁）。
     为什么解码和预览要分开——性能（2026-11-25 本机实测）：
     cv2.QRCodeDetector.detectAndDecode 在 640x480 上约 150 ms/帧，“灰度 +
@@ -174,7 +170,7 @@ class QrScanner(threading.Thread):
     zoom=args.qr_zoom)，随后马上 start() 起线程。线程起来后一直在跑，
     进入/退出 qr 模式只改状态，不重启线程。"""
 
-    def __init__(self, confirm=1, zoom=False):
+    def __init__(self, confirm=1, zoom=False, *, single_result=False):
         """建一个扫码线程（只建对象和属性；线程要另外调 start() 才启动）。
 
         参数：confirm —— 同一个码要连续解出几次才算一次扫码，对应命令行
@@ -189,6 +185,8 @@ class QrScanner(threading.Thread):
         # zoom：是否打开放大补救（--qr-zoom）。
         self.confirm = max(1, int(confirm))
         self.zoom = bool(zoom)
+        self._single_result = single_result
+        self._first_task = None
         # ---- 对外的结果和状态（外面读之前先拿 self.lock）----
         # lock 是线程锁：同一时刻只让一个线程进到持锁的那段代码里，免得
         # 一个线程写到一半被另一个读走。
@@ -310,7 +308,8 @@ class QrScanner(threading.Thread):
         信箱里永远只有最新一帧：上一帧还没被解走就被新帧覆盖，所以解码
         慢了不会积压。"""
         with self.lock:
-            if self._active and not self._closed and source_ns > self._mode_since_ns:
+            if (self._active and not self._closed and source_ns > self._mode_since_ns
+                    and self._first_task is None):
                 self._frame = frame
                 self._frame_ready.set()
         # 不管在不在 qr 模式，都画一张预览图（按 j 预览时靠它出画面）。
@@ -406,6 +405,12 @@ class QrScanner(threading.Thread):
         正常运行时没人调（线程走的是 run() → _consider）。"""
         return self._consider(text, now=now)
 
+    @property
+    def first_task(self):
+        """单次扫码模式确认的首码，保留到进程结束。"""
+        with self.lock:
+            return self._first_task
+
     def _consider(self, text, now=None, generation=None):
         """登记一次扫码事件；同一个码不离画面不重复算，返回是否新的一次。
 
@@ -434,6 +439,8 @@ class QrScanner(threading.Thread):
             # 不在 qr 模式、或解码中途切换过模式（代次变了）：不算。
             if not self._active or (generation is not None and generation != self.generation):
                 return False
+            if self._first_task is not None:
+                return False
             # 连续计数：和上一个合法码相同就加一，换码就从 1 重新数；没凑够
             # confirm 次先不算。
             if digits == self._candidate:
@@ -452,6 +459,8 @@ class QrScanner(threading.Thread):
             if not fresh:
                 return False
             self._result_text = text.strip()
+            if self._single_result:
+                self._first_task = digits
             self.scan_id += 1
             self.latest = {'status': 'SENT', 'digits': digits,
                            'text': self._result_text,

@@ -10,7 +10,7 @@
 <body>
 <span class="badge">原料区 · 独立调试</span>
 <h1 style="margin-top:15px">一键定位与三区抓取</h1>
-<p>将车摆在原料区、朝向作业位置。启动时将当前朝向设为 <b>yaw 90°</b>，自动准备机构、视觉定位并接收新版RDK三区报告。三个区域报告均会按对应目标自动抓取，每块返回后再识别下一物料。三块均完成时收起停车。</p>
+<p>将车摆在原料区，朝向作业位置。启动时将当前朝向记为 <b>yaw 90°</b>。车端定位后，按任务码顺序将三块物料放入 A、B、C 槽，完成后收起停车。</p></p>
 <p class="note"><a href="粗加工与暂存区调试.html">切换到粗加工 / 暂存区独立调试</a></p>
 <main>
 <section class="card">
@@ -30,18 +30,16 @@
 </section>
 <section class="card">
 <h2 style="margin-top:0;font-size:19px">本次执行流程</h2>
-<p class="note">原料区夹紧98°，到站张开30°，入槽松爪45°。270°舵机的A/B/C槽位为30°/150°/270°。</p>
+<p class="note">车载屏显示当前模式。M0 每块重新识别，M1 在同一次停稳期间最多连抓两块。指定顺序为红、黑、浅蓝时，如果只看到红和浅蓝，先抓红，再回识别位找黑。</p>
 <ol>
-<li>当前朝向记为90°；A槽30°，同步带7040、夹爪轴3010脉冲、丝杆2000脉冲准备，夹爪30°张开；丝杆优先到位反馈，最多等1秒。</li>
-<li>视觉中心定位到(320,240)±3像素；停车100ms建立四轮位置保持后，仅RM转到435°，丝杆保持2000，取消丝杆21000指令及等待。</li>
-<li>只发送一次当前颜色，等待新版10字节0x11状态帧：STATE=5、颜色匹配且REGION=1/2/3；首个匹配报告最多等30秒。</li>
-<li>锁存首个匹配区域并自动抓取：1中下同步带7150/夹爪轴1191脉冲/丝杆22000；2左上同步带6450/夹爪轴4035脉冲/丝杆22000；3右上同步带7850/夹爪轴4035脉冲/丝杆22000。首组并行，夹爪轴确认到位后才继续。</li>
-<li>三区共用：98°夹紧固定等600ms → 仅右上前两块夹爪轴单独到3572脉冲（确认到位，中下/左上跳过，第三块右上也跳过）→ 丝杆14200固定等300ms → 同步带1540与夹爪轴66脉冲同时下发 → 丝杆20000固定等500ms → 45°松开固定等300ms。</li>
-<li>前两块：同步带7100、丝杆2000、夹爪轴2812脉冲同时返回；270°舵机转下一槽，不等待。然后单发下一块颜色，重新等区域报告。</li>
-<li>第三块：先同时下发同步带1540、丝杆12500、夹爪轴66脉冲收起；从下发满100ms且夹爪轴到位后，270°舵机再回A槽30°，不等舵机反馈，随后继续。采用RTOS tick计时，不阻塞其他任务；夹爪轴最多等5秒，未到位报错。本页独立1E完成后停车；真实路线沿原回位流程继续。</li>
-<li>06随时中止并清除记录。等待每块首报告最多30秒，抓取期间使用各动作独立等待时间。旧LEN=2帧不兼容。</li>
+<li>转盘切到 A 槽，夹爪张开到 30°。同步带、7 号轴、丝杆分别到 7040、2700、2000。视觉对准后停车 300 ms，锁定四轮，再给 7 号轴下发 2700。</li>
+<li>请求当前颜色，等 RDK 确认并上报三区颜色。屏幕 L、R、C 分别代表左上、右上、中下。00 为空，FF 为歧义，同色出现在多个区也不抓该色。当前颜色无法唯一定位时继续等，单次请求最多等 30 秒。</li>
+<li>首块按识别区域移动。同步带和 7 号轴的目标分别为中下 7150/1191、左上 6450/4200、右上 7850/4150。夹爪先到 70°，丝杆下到 25500。</li>
+<li>夹爪到 103°，等 600 ms。丝杆抬到 14200，前两块从右上抓取时 7 号轴同步到 3572。同步带和 7 号轴回到 1340/80，丝杆到 21700 等 500 ms，夹爪松到 45° 等 300 ms。</li>
+<li>M1 若同一帧也识别出紧邻的下一块，屏幕 Next 显示颜色和区域。丝杆先抬到 14200，800 ms 内没有到位反馈就停机报错。到位后换槽、夹爪到 70°，直接移到下一抓取点，再单独下到 25500 夹取。两次夹取间原料盘需保持静止。</li>
+<li>需要重新识别时，同步带、7 号轴、丝杆回到 7100、2700、2000，转盘切到下一槽。第三块入槽后收至 1540、66、12500，转盘回 A 槽。</li>
 </ol>
-<p class="note">丝杆/同步带只等9F主动到位通知，不进行位置回读；丝杆最多等1秒、同步带最多等2秒，未确认也放行，已确认则提前继续。放行不代表实际到位。RM反馈有效时最多等1.5秒，提前到位则立即继续，未到位也放行；RM反馈失效仍停车并蜂鸣约5秒。屏幕9F:Y/N表示是否收到主动到位帧。舵机槽位只下发角度、不等待反馈。</p>
+<p class="note">点击中止可停止机构并清除缓存。除连抓前的离槽抬升外，各轴仍按到位反馈或步骤等待上限继续。A、B、C 槽分别为 30°、150°、270°。</p>
 </section>
 <section class="card wide"><div class="row" style="margin-top:0"><b>串口记录</b><button id="clear">清空</button><button id="copy">复制启动帧</button></div><small id="frames"></small><pre id="log" aria-live="polite">等待连接…</pre></section>
 </main>
@@ -248,7 +246,7 @@ if(navigator.usb) navigator.usb.addEventListener('disconnect',e=>{
 });
 $('connect').onclick=async()=>{if(port||busy)return;busy=true;controls();try{const baud=Number($('baud').value);const selected=await openAnyPort(baud,$('serialMode').value);port=selected;reading=true;rx=[];running=false;$('connection').textContent='已连接 @'+baud+(selected.kind==='usb'?' · WebUSB':' · Web Serial');status('已连接，可以启动原料区。');readLoop(selected)}catch(e){status(usbErrText(e))}finally{busy=false;controls()}};
 $('disconnect').onclick=async()=>{epoch++;reading=false;cancelPending(Error('主动断开'));if(reader)try{await reader.cancel()}catch(e){}status('已断开；断开串口不会自动停止车端动作。');controls()};
-$('start').onclick=async()=>{if(busy||running)return;let digits;try{digits=taskBytes()}catch(e){status(e.message);return}busy=true;const token=++epoch;controls();try{status('正在注入任务码…');await command(frame(0x1B,digits));if(token!==epoch)return;status('正在启动原料区…');running=true;await command(frame(0x1E,[Number($('batch').value)]));if(token!==epoch)return;status('车端已确认启动，当前朝向已记为90°。正在定位并等待三区报告，按区域自动抓取三块，返回后发送下一物料颜色；进度与故障请看车载屏。')}catch(e){if(token===epoch)status(e.message)}finally{busy=false;controls()}};
+$('start').onclick=async()=>{if(busy||running)return;let digits;try{digits=taskBytes()}catch(e){status(e.message);return}busy=true;const token=++epoch;controls();try{status('正在注入任务码…');await command(frame(0x1B,digits));if(token!==epoch)return;status('正在启动原料区…');running=true;await command(frame(0x1E,[Number($('batch').value)]));if(token!==epoch)return;status('车端已确认启动，当前朝向已记为90°。正在定位并按任务码顺序抓取。模式、进度与故障请看车载屏。')}catch(e){if(token===epoch)status(e.message)}finally{busy=false;controls()}};
 $('abort').onclick=async()=>{epoch++;cancelPending(Error('已中止'));busy=true;controls();try{await command(frame(6));running=false;status('车端已确认中止，机构停止，夹爪保持当前角度。')}catch(e){status(e.message)}finally{busy=false;controls()}};
 $('clear').onclick=()=>{$('log').textContent=''};
 $('copy').onclick=async()=>{try{await navigator.clipboard.writeText(hex(frame(0x1E,[Number($('batch').value)])));status('已复制启动帧')}catch(e){status('启动帧已显示在串口记录上方，可手动复制')}};

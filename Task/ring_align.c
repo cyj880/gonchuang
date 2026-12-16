@@ -4,7 +4,7 @@
 
 #define RING_TIMEOUT_MS 60000u
 #define RING_TEST_MS 500u
-#define RING_TOL_PX 1.5f      /* 圆环对位 XY 容差：±1.5 px(2026-12-15, 原3；x/y为整数像素, 等效|误差|<=1px) */
+#define RING_TOL_PX 1.0f      /* 圆环对位 XY 容差：±1 px(2026-12-15 18:26, 原1.5) */
 #define RING_TARGET_X_PX 320
 #define RING_MID_TARGET_X_PX 320 /* 中间环(points[1])期望X：完整站点X判定单独用它，实车有固定偏差时只改这里 */
 #define RING_TARGET_Y_PX 240  /* modes 0/4 center average Y; mode 3 is yaw only */
@@ -12,9 +12,29 @@
 #define RING_SETTLE_FRAMES 15u /* 对位/码垛完成确认：连续15个新有效结果才进夹放(2026-12-08, 原8/5) */
 #define RING_HOLD_PX 4        /* XY 超过4 px才清零进度 */
 #define RING_HOLD_YAW_CDEG 70 /* Yaw 超过0.7°才清零进度 */
+/* 2026-12-15: 对位控制律改为西理工开源视觉对位同款(USER_Code/chassis_control.c visual_pos_adj):
+   纯P(v=Kp*err) + 误差非零时保证最小速度 + 最大速度限幅；容差内仍持续推向中心(目标不置0，
+   误差恰为0才停)；完成判据由"15个新帧"改为"连续停留在容差内 1.0s"(开源 delay_visual>200×5ms)。
+   无积分/微分；输出仍经 ramp_output 的加减速限幅。 */
+#define RING_P_KP_XY        0.5f   /* XY P增益：RPM/px (2026-12-15 1.2→0.5: 末端降速，原开源值1.2) */
+#define RING_P_XY_MIN_RPM   0.05f  /* 误差非零最小速度(2026-12-15 0.5→0.1→0.05: 末端降速) */
+#define RING_P_XY_MAX_RPM   24.0f  /* XY 速度上限(沿用原远段上限) */
+#define RING_P_XY_NEAR_PX     4.0f   /* 末端区：|误差|<=4px 时封顶(2026-12-15, 原2) */
+#define RING_P_XY_NEAR_MAX_RPM 0.3f  /* 末端最大速度(2026-12-16 02:15 稍稍加快: 0.2→0.3RPM) */
+#define RING_P_KP_YAW       0.02f  /* Yaw P增益：RPM/0.01° (2026-12-15 0.038→0.02: 末端降速) */
+#define RING_P_YAW_MIN_RPM  0.05f  /* 2026-12-15 0.5→0.05 */
+#define RING_P_YAW_MAX_RPM  8.0f   /* 沿用原 yaw 上限 */
+#define RING_P_YAW_NEAR_CDEG    150.0f /* 末端区：|yaw|<=1.5° 封顶(2026-12-15, 原1°) */
+#define RING_P_YAW_NEAR_MAX_RPM 0.2f   /* 末端最大旋转(2026-12-16 02:15 稍稍加快: 0.15→0.2RPM) */
+#define RING_FINE_XY_CORR_MIN_RPM  0.3f  /* 仅圆环精对位：单轴超差后的最小修正速度 */
+#define RING_FINE_YAW_CORR_MIN_RPM 0.2f  /* 仅圆环精对位：Yaw超差后的最小修正速度 */
+#define RING_SETTLE_MS      1000u  /* 模式0 连续在容差内的时间(开源 delay_visual 200×5ms) */
+#define RING_COARSE_XY_PX     5.0f  /* 2026-12-15 18:26 粗对位门限: |ex|,|ey|<=5px(原10) */
+#define RING_COARSE_YAW_CDEG  200   /* 粗对位门限: |yaw|<=2.0° */
+#define RING5_SETTLE_MS     500u   /* 模式5 码垛连续在容差内时间(开源目标3: 每拍+2×5ms≈0.5s) */
 /* 第二轮暂存(码垛 mode5)保留独立容差和迟滞。 */
-#define RING5_TOL_PX        8
-#define RING5_TOL_YAW_CDEG  80
+#define RING5_TOL_PX        10   /* 2026-12-16 03:36: 8→10px */
+#define RING5_TOL_YAW_CDEG  100  /* 2026-12-16 03:36: 80→100(±1.0°) */
 #define RING5_HOLD_PX       (2 * RING5_TOL_PX)
 #define RING5_HOLD_YAW_CDEG (2 * RING5_TOL_YAW_CDEG)
 #define RING_MAX_RING_Y_PX 20 /* 单环上行限制：任一环的Y偏离240超过20px本帧不计数(2026-12-08放宽一倍, 原10)，防左右环一高一低被平均抵消
@@ -67,6 +87,9 @@ static uint8_t align_mode; /* 0 station: XY + yaw, 3 yaw only, 4 XY, 5 stack(单
 static int8_t yaw_sign = -1; /* OP3/FF实测有效：正视觉Yaw用负旋转，粗加工/暂存共用；0x15可覆盖。 */
 static uint32_t start_ms, step_ms, last_sequence, test_ms, test_sequence;
 static uint8_t settled, test_after_valid;
+static uint32_t settle_start_ms; /* 2026-12-15: 连续在容差内的起点(ms) */
+static uint8_t fine_stage;       /* 0=粗对位(到10px/2°) 1=精对位(±1.5px/±0.4°) */
+static uint8_t coarse_reached;   /* 1=粗对位已到位, 等主控下放丝杆后调 EnterFine */
 static int8_t test_sign;
 static int16_t test_before, test_after;
 static float speed_x, speed_y, speed_w;
@@ -117,7 +140,10 @@ static uint8_t is_crawl(float speed, float target)
 
 static int rpm_command(float speed, uint8_t crawl)
 {
-    if (native_crawl && crawl)
+    /* 2026-12-15: 四轮支持 0.1RPM 单位时所有速度都按 0.1RPM 下发(原仅 0.5RPM 爬行档)；
+       否则 1px 误差/0.01° 的 P 输出都会被取整成 1RPM 整，末端显得又快又抖。 */
+    (void)crawl;
+    if (native_crawl)
         return rpm_round(speed * 10.0f);
     return 10 * rpm_round(speed);
 }
@@ -247,82 +273,45 @@ static float center_speed(float error)
     return error < 0 ? -speed : speed;
 }
 
+/* 2026-12-15: 开源同款纯P：误差非零时按 Kp*|e| 给速度，钳到[最小速度, 上限]；
+   方向随误差符号。容差内也会被调用(继续朝中心推)，误差为0才返回0。 */
 static float station_center_speed(RingXYPid *pid, float error, const RDK_RingResult *r)
 {
     float distance = fabsf(error);
-    float tolerance = align_mode == 5 ? (float)RING5_TOL_PX : RING_TOL_PX; /* 2026-12-15: RING_TOL_PX改浮点1.5 */
-    float blend_start = align_mode == 5 ? RING5_XY_PID_BLEND_START_PX : RING_XY_PID_BLEND_START_PX;
-    float blend_end = align_mode == 5 ? RING5_XY_PID_BLEND_END_PX : RING_XY_PID_BLEND_END_PX;
-    float original, direction, speed;
-    uint32_t elapsed_ms;
-
-    if (distance <= tolerance || distance >= blend_end)
-    {
-        pid->sequence = 0;
-        return distance <= tolerance ? 0.0f : center_speed(error);
-    }
-    direction = error < 0.0f ? -1.0f : 1.0f;
-    if (align_mode == 0 && distance <= blend_start)
-    {
-        pid->sequence = 0;
-        if (distance <= 5.0f) return direction * RING_CRAWL_RPM;
-        return direction * (distance < 8.0f ? 1.0f : 2.0f);
-    }
-    if (pid->sequence == r->sequence) return pid->command;
-
-    elapsed_ms = r->received_ms - pid->received_ms;
-    if (!pid->sequence || !elapsed_ms || elapsed_ms > RING_XY_PID_MAX_GAP_MS ||
-        error * pid->error <= 0.0f)
-    {
-        pid->rate = pid->i_rpm = 0.0f;
-    }
+    float speed;
+    (void)pid;
+    (void)r;
+    if (distance == 0.0f) return 0.0f;
+    /* 2026-12-15 末端降速两段线性(在 NEAR 处连续，无跳变):
+       |e|<=NEAR: 0→NEAR_MAX 线性; 之外: NEAR_MAX + Kp*(|e|-NEAR)，上限 MAX。 */
+    if (distance <= RING_P_XY_NEAR_PX)
+        speed = RING_P_XY_NEAR_MAX_RPM * distance / RING_P_XY_NEAR_PX;
     else
-    {
-        float dt = elapsed_ms * 0.001f;
-        float rate = (error - pid->error) / dt;
-        pid->rate += dt / (RING_XY_PID_D_TAU_S + dt) * (rate - pid->rate);
-        pid->i_rpm += RING_XY_PID_KI * error * dt;
-        if (pid->i_rpm > RING_XY_PID_I_MAX_RPM) pid->i_rpm = RING_XY_PID_I_MAX_RPM;
-        if (pid->i_rpm < -RING_XY_PID_I_MAX_RPM) pid->i_rpm = -RING_XY_PID_I_MAX_RPM;
-    }
-
-    original = fabsf(center_speed(error));
-    speed = RING_XY_PID_KP * distance + direction * pid->i_rpm;
-    /* 只在靠近目标时用微分提前减速；越线后由新误差决定方向。 */
-    if (direction * pid->rate < 0.0f) speed += RING_XY_PID_KD * direction * pid->rate;
-    if (align_mode == 0)
-    {
-        if (speed < 2.0f) speed = 2.0f;
-    }
-    else if (speed < RING_FINE_XY_NEAR_RPM) speed = RING_FINE_XY_NEAR_RPM;
-    if (speed > original) speed = original;
-    if (distance > blend_start)
-        speed += (original - speed) * (distance - blend_start) / (blend_end - blend_start);
-
-    pid->sequence = r->sequence;
-    pid->received_ms = r->received_ms;
-    pid->error = error;
-    pid->command = direction * speed;
-    return pid->command;
+        speed = RING_P_XY_NEAR_MAX_RPM + RING_P_KP_XY * (distance - RING_P_XY_NEAR_PX);
+    if (align_mode == 0 && fine_stage && distance > RING_TOL_PX && speed < RING_FINE_XY_CORR_MIN_RPM)
+        speed = RING_FINE_XY_CORR_MIN_RPM;
+    if (speed < RING_P_XY_MIN_RPM) speed = RING_P_XY_MIN_RPM;
+    if (speed > RING_P_XY_MAX_RPM) speed = RING_P_XY_MAX_RPM;
+    return error < 0.0f ? -speed : speed;
 }
 
 static float yaw_speed(int16_t yaw_cdeg)
 {
     float error = fabsf((float)yaw_cdeg);
     float speed;
+    if (error == 0.0f) return 0.0f;
     if (align_mode == 0 || align_mode == 5)
     {
-        float near_rpm = align_mode == 0 ? RING_CRAWL_RPM : 1.0f;
-        if (error <= RING_FINE_YAW_NEAR_CDEG)
-            speed = near_rpm;
-        else if (error <= RING_FINE_YAW_CDEG)
-            speed = near_rpm + (RING_FINE_YAW_RPM - near_rpm) * (error - RING_FINE_YAW_NEAR_CDEG) /
-                (RING_FINE_YAW_CDEG - RING_FINE_YAW_NEAR_CDEG);
+        /* 2026-12-15: 开源同款纯P + 最小速度 + 上限 */
+        /* 2026-12-15 末端降速两段线性(在 NEAR 处连续) */
+        if (error <= RING_P_YAW_NEAR_CDEG)
+            speed = RING_P_YAW_NEAR_MAX_RPM * error / RING_P_YAW_NEAR_CDEG;
         else
-        {
-            speed = RING_FINE_YAW_RPM + (error - RING_FINE_YAW_CDEG) * 0.03f;
-            if (speed > RING_YAW_FAR_MAX_RPM) speed = RING_YAW_FAR_MAX_RPM;
-        }
+            speed = RING_P_YAW_NEAR_MAX_RPM + RING_P_KP_YAW * (error - RING_P_YAW_NEAR_CDEG);
+        if (align_mode == 0 && fine_stage && error > RING_TOL_YAW_CDEG && speed < RING_FINE_YAW_CORR_MIN_RPM)
+            speed = RING_FINE_YAW_CORR_MIN_RPM;
+        if (speed < RING_P_YAW_MIN_RPM) speed = RING_P_YAW_MIN_RPM;
+        if (speed > RING_P_YAW_MAX_RPM) speed = RING_P_YAW_MAX_RPM;
     }
     else
     {
@@ -339,6 +328,8 @@ void RingAlign_Start(uint32_t now_ms)
     start_ms = step_ms = now_ms;
     last_sequence = 0;
     settled = 0;
+    fine_stage = 0;
+    coarse_reached = 0;
     test_after_valid = 0;
     state = yaw_sign ? ALIGN_WAIT_DATA : ALIGN_WAIT_DIR;
     reset_motion();
@@ -356,6 +347,18 @@ void RingAlign_ResetYawSign(void)
 {
     /* 与实车验证有效的 AA 55 15 03 FF 17 0D 0A（OP3 / -1）保持一致。 */
     yaw_sign = -1;
+}
+
+uint8_t RingAlign_CoarseReached(void)
+{
+    return coarse_reached;
+}
+
+void RingAlign_EnterFine(void)
+{
+    fine_stage = 1;
+    coarse_reached = 0;
+    settled = 0;
 }
 
 void RingAlign_Stop(void)
@@ -459,35 +462,35 @@ void RingAlign_Update(const RDK_RingResult *r, uint32_t now_ms, RingAlignMotion 
     {
         /* 码垛(0x14帧)：用最新单中心点和视觉Yaw并行对位。
            图像Y->vx，图像X->vy。FLAGS=0时停车等待。 */
-        int xy_bad, yaw_bad, xy_far, yaw_far;
+        /* 2026-12-15: 开源同款控制——纯P持续朝中心推(容差内不置0)，任一帧超差清停留计时，
+           连续在容差内 RING5_SETTLE_MS 才 DONE。 */
+        int xy_bad, yaw_bad;
         if (!r->yaw_valid)
         { state = ALIGN_WAIT_DATA; settled = 0; *out = decay_and_output(dt); return; }
         sum_x = (int)r->points[0].x - RING_TARGET_X_PX;
         sum_y = (int)r->points[0].y - RING_TARGET_Y_PX;
         xy_bad = (sum_x < -RING5_TOL_PX || sum_x > RING5_TOL_PX ||
                   sum_y < -RING5_TOL_PX || sum_y > RING5_TOL_PX);
-        xy_far = (sum_x < -RING5_HOLD_PX || sum_x > RING5_HOLD_PX ||
-                  sum_y < -RING5_HOLD_PX || sum_y > RING5_HOLD_PX);
         yaw_bad = (r->yaw_cdeg < -RING5_TOL_YAW_CDEG ||
                    r->yaw_cdeg > RING5_TOL_YAW_CDEG);
-        yaw_far = (r->yaw_cdeg < -RING5_HOLD_YAW_CDEG ||
-                   r->yaw_cdeg > RING5_HOLD_YAW_CDEG);
+        if (sum_x || sum_y)
+        {
+            vy = station_center_speed(&xy_pid_y, -(float)sum_x, r);
+            vx = station_center_speed(&xy_pid_x, (float)sum_y, r);
+        }
+        if (r->yaw_cdeg) w = yaw_speed(r->yaw_cdeg);
         if (xy_bad || yaw_bad)
         {
+            settled = 0;
             next = xy_bad ? ALIGN_CENTER : ALIGN_YAW;
-            if (xy_bad)
-            {
-                vy = station_center_speed(&xy_pid_y, -(float)sum_x, r);
-                vx = station_center_speed(&xy_pid_x, (float)sum_y, r);
-            }
-            if (yaw_bad) w = yaw_speed(r->yaw_cdeg);
-            if (xy_far || yaw_far) settled = 0;
         }
         else
         {
-            if (fresh_sample && ++settled >= RING_SETTLE_FRAMES) state = ALIGN_DONE;
-            else state = ALIGN_SETTLE;
-            *out = settle_and_output(dt);
+            if (!settled) { settled = 1; settle_start_ms = now_ms; }
+            if ((now_ms - settle_start_ms) >= RING5_SETTLE_MS)
+            { state = ALIGN_DONE; *out = settle_and_output(dt); return; }
+            state = ALIGN_SETTLE;
+            *out = ramp_output(vx, vy, w, dt, 1u);   /* 容差内继续推 */
             return;
         }
     }
@@ -509,16 +512,14 @@ void RingAlign_Update(const RDK_RingResult *r, uint32_t now_ms, RingAlignMotion 
                会把某一环的跳变稀释成1/3而漏过容差，且环距不对称时平均值本身有偏；
                三环仍用于齐全性/ID校验，并保留单环Y上限(ring_bad)做数据可信度兜底。
                判据与修正必须同源。 */
+            /* 2026-12-15: 开源同款控制——纯P持续朝中心推(容差内不置0)，任一帧超差清停留计时，
+               连续在容差内 RING_SETTLE_MS 才 DONE。 */
             int ex = (int)r->points[1].x - RING_MID_TARGET_X_PX;
             int ey = (int)r->points[1].y - RING_TARGET_Y_PX;
             int xy_bad = (ex < -RING_TOL_PX || ex > RING_TOL_PX ||
                           ey < -RING_TOL_PX || ey > RING_TOL_PX);
-            int xy_far = (ex < -RING_HOLD_PX || ex > RING_HOLD_PX ||
-                          ey < -RING_HOLD_PX || ey > RING_HOLD_PX);
             int yaw_bad = (r->yaw_cdeg < -RING_TOL_YAW_CDEG ||
                            r->yaw_cdeg > RING_TOL_YAW_CDEG);
-            int yaw_far = (r->yaw_cdeg < -RING_HOLD_YAW_CDEG ||
-                           r->yaw_cdeg > RING_HOLD_YAW_CDEG);
             int ring_bad = 0;
 
             if (!r->yaw_valid)
@@ -533,30 +534,59 @@ void RingAlign_Update(const RDK_RingResult *r, uint32_t now_ms, RingAlignMotion 
                 if (dy < -RING_MAX_RING_Y_PX || dy > RING_MAX_RING_Y_PX) ring_bad = 1;
             }
 
-            if (xy_bad || yaw_bad)
+            /* 三环Y上限仅用于确认粗对位到位；超限时仍按中环XY和视觉Yaw修正。
+               粗对位确认后停轮，等丝杆下放再进入精对位。 */
+            if (!fine_stage)
             {
-                next = xy_bad ? ALIGN_CENTER : ALIGN_YAW;
-                if (xy_bad)
+                if (!ring_bad &&
+                    fabsf((float)ex) <= RING_COARSE_XY_PX && fabsf((float)ey) <= RING_COARSE_XY_PX &&
+                    r->yaw_cdeg >= -RING_COARSE_YAW_CDEG && r->yaw_cdeg <= RING_COARSE_YAW_CDEG)
                 {
-                    /* 图像Y控制车体vx，图像X控制vy；XY 均用中间环误差。 */
-                    vy = station_center_speed(&xy_pid_y, -(float)ex, r);
-                    vx = station_center_speed(&xy_pid_x, (float)ey, r);
-                }
-                if (yaw_bad) w = yaw_speed(r->yaw_cdeg);
-                if (xy_far || yaw_far) settled = 0;
-            }
-            else
-            {
-                if (ring_bad)
-                {   /* 平均合格但存在单环超限：不计数也不动，等下一帧重新识别。 */
+                    coarse_reached = 1;
                     settled = 0;
                     state = ALIGN_SETTLE;
                     *out = settle_and_output(dt);
                     return;
                 }
-                if (fresh_sample && ++settled >= RING_SETTLE_FRAMES) state = ALIGN_DONE;
-                else state = ALIGN_SETTLE;
+                if (ex || ey)
+                {
+                    vy = station_center_speed(&xy_pid_y, -(float)ex, r);
+                    vx = station_center_speed(&xy_pid_x, (float)ey, r);
+                }
+                if (r->yaw_cdeg) w = yaw_speed(r->yaw_cdeg);
+                next = (fabsf((float)ex) > RING_COARSE_XY_PX || fabsf((float)ey) > RING_COARSE_XY_PX)
+                       ? ALIGN_CENTER : ALIGN_YAW;
+                state = next;
+                *out = ramp_output(vx, vy, w, dt, 1u);
+                return;
+            }
+
+            /* 精对位阶段: 图像Y控制车体vx，图像X控制vy：误差非零就按纯P推(含容差内 ±1px)。 */
+            if (ex || ey)
+            {
+                vy = station_center_speed(&xy_pid_y, -(float)ex, r);
+                vx = station_center_speed(&xy_pid_x, (float)ey, r);
+            }
+            if (r->yaw_cdeg) w = yaw_speed(r->yaw_cdeg);
+            if (xy_bad || yaw_bad)
+            {
+                settled = 0;   /* 任一帧超差：停留计时清零 */
+                next = xy_bad ? ALIGN_CENTER : ALIGN_YAW;
+            }
+            else if (ring_bad)
+            {   /* 平均合格但存在单环超限：不计数也不动，等下一帧重新识别。 */
+                settled = 0;
+                state = ALIGN_SETTLE;
                 *out = settle_and_output(dt);
+                return;
+            }
+            else
+            {
+                if (!settled) { settled = 1; settle_start_ms = now_ms; }
+                if ((now_ms - settle_start_ms) >= RING_SETTLE_MS)
+                { state = ALIGN_DONE; *out = settle_and_output(dt); return; }
+                state = ALIGN_SETTLE;
+                *out = ramp_output(vx, vy, w, dt, 1u);   /* 容差内继续推 */
                 return;
             }
         }

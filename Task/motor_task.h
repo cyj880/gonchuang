@@ -48,18 +48,16 @@
        ZigBee(UART7) 收到的脉冲定距命令（串口助手调车 + 里程计标定）        */
 #define MOTOR_TASK_AUTO_DEMO     0
 
-/* 路线扫码调试开关：0=原到站停鸣500ms后继续(无视觉调试阶段)；1=启用缓行找码。
-   打开扫码后：到扫码区自动创建UART8转发任务(向显示屏转发任务码)，
-   扫码成功即删除该任务；开关为0时两者都不会发生。
-   2026-11-16 重新开启：扫码区按 debug_qr_scan_dir 方向 5RPM 缓行找码，
-   扫到码即停车并上屏任务码；300000 脉冲(约458mm)内未扫到则报 no next。 */
-#define MOTOR_ROUTE_QR_SCAN_ENABLE 0  /*2026-12-06: 关闭, 到扫码区直接续走, 任务码用开机默认或手动注入; 2026-11-17曾重新开启*/
+/* 路线扫码开关：已挪到 User/main.c 顶部的 ROUTE_QR_SCAN_ENABLE / g_route_qr_scan_enable。
+   0=到扫码区直接续走(任务码用开机默认或手动注入)；1=到扫码区低速找码并上屏任务码。 */
+extern const uint8_t g_route_qr_scan_enable;
 
 /* ==================== 对外接口 ==================== */
 
 /* 放料夹爪角度：在User/main.c顶部的PLACE_CLAW_CLOSE_DEG/OPEN_DEG修改。 */
 extern const float g_place_claw_close_deg;
 extern const float g_place_claw_open_deg;
+extern uint8_t Raw_Grab_Mode; /* 0 逐块识别，1 顺序连抓 */
 extern const float g_straight_speed_scale; /* main.c的STRAIGHT_SPEED_SCALE，1.0保持当前直行巡航上限 */
 
 /* 四轮速度直控：s1~s4 为带符号转速(RPM)，正负即方向，自动查表定方向位并限幅。
@@ -113,6 +111,7 @@ enum { MOTOR_GRAB_WAIT_LIFT = 1, MOTOR_GRAB_WAIT_BELT = 2, MOTOR_GRAB_WAIT_RM = 
 typedef struct
 {
     uint8_t active, pick, step, started, servo, axes, waiting;
+    uint8_t color, left, right, center, next_color, next_region; /* 当前颜色、同帧三区快照与待连抓目标 */
     uint8_t stage, vision_tx, region; /*stage:0纯动作抓取、1到站准备、2对位后准备、3三区抓取；vision_tx仅表示STM32已下发mode4，不是RDK应答。*/
     uint8_t feedback; /*丝杆/同步带9F主动到位帧标志，位定义同MOTOR_GRAB_WAIT_*。*/
     int32_t lift_target, belt_target; /*丝杆为负坐标；目标仅对应axes中的轴。*/
