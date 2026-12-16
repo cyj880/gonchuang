@@ -52,7 +52,7 @@ static void lcd_odom_cmd_line(void)
     LCD_SetColor(LCD_YELLOW);
     if (Motor_RunFault() != MOTOR_RUN_FAULT_NONE)
     {
-        static const char *const reason[] = {"", "ODOM", "NO PROGRESS", "TIMEOUT"};
+        static const char *const reason[] = {"", "ODOM", "NO PROGRESS", "TIMEOUT", "QR NO CODE"};
         uint8_t fault = Motor_RunFault();
         LCD_Printf(0, 64, LCD_6X8, "%s %-16s", Motor_OdomWaiting() ? "WAIT" : "STOP", reason[fault]);
     }

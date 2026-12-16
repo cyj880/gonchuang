@@ -287,7 +287,13 @@ static void UART8_SendU8(uint8_t v)
     UART8_SendByte((uint8_t)('0' + v % 10));
 }
 
-/* 发一行任务码给显示屏：426+213+432+123 */
+static void uart8_send_code_line(const char *code)
+{
+    UART8_SendString(code);
+    UART8_SendString("\r\n");
+}
+
+/* 显示上报任务创建失败时的直接发送。 */
 void UART8_SendTaskCode(void)
 {
     char buf[16];
@@ -295,8 +301,7 @@ void UART8_SendTaskCode(void)
     if (!g_link.valid) return;
 
     UART8_GetCode(buf);
-    UART8_SendString(buf);
-    UART8_SendString("\r\n");
+    uart8_send_code_line(buf);
 }
 
 /* 立刻发一行状态给显示屏：S,抓取正确,放置正确,当前载物 */
@@ -345,28 +350,36 @@ void UART8_StatClear(void)
 }
 
 /* ==================================================================
-   六、可选任务：只在"内容真的变了"的时候转发，不做周期心跳
-     - 任务码内容变化 -> 发一行任务码
+   六、显示上报：首次扫码成功后启动。后续扫码用通知唤醒，不等待状态轮询。
+     - 任务码发布序号变化 -> 发一行任务码（下一轮同码也发）
      - 抓取/放置/载物 有变化 -> 发一行状态
    （本任务不碰 g_link.changed，上层逻辑照旧可以用
      UART8_NewCode()/UART8_ClearChanged() 判断新码）
    ================================================================== */
 void UART8_ReportTask(void *pvParameters)
 {
-    char     code_now[16];
-    char     code_last[16] = "";
-    uint8_t  last_g = 0xFF, last_p = 0xFF, last_l = 0xFF;
+    char code[16];
+    uint16_t last_seq = 0;
+    uint8_t sent_code = 0;
+    uint8_t last_g = 0xFF, last_p = 0xFF, last_l = 0xFF;
 
     (void)pvParameters;
 
     for (;;)
     {
-        /* 1) 任务码内容变了 -> 转发任务码行 */
-        UART8_GetCode(code_now);
-        if (g_link.valid && strcmp(code_now, code_last) != 0)
+        uint8_t send_code;
+        taskENTER_CRITICAL();
+        send_code = g_link.valid && (!sent_code || g_link.seq != last_seq);
+        if (send_code)
         {
-            UART8_SendTaskCode();
-            strcpy(code_last, code_now);
+            last_seq = g_link.seq;
+            UART8_GetCode(code);
+        }
+        taskEXIT_CRITICAL();
+        if (send_code)
+        {
+            uart8_send_code_line(code);
+            sent_code = 1;
         }
 
         /* 2) 搬运信息有变化 -> 转发状态行 */
@@ -380,6 +393,6 @@ void UART8_ReportTask(void *pvParameters)
             last_l = g_link_stat.load;
         }
 
-        vTaskDelay(pdMS_TO_TICKS(1000));   /*实时性要求低: 1s轮询足够, 夹/放后最多1s到屏*/
+        (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000)); /* 状态变化最多等1秒。 */
     }
 }

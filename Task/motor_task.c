@@ -390,7 +390,8 @@ static void pulse_build(int32_t out[MOTOR_NUM], uint8_t dir, uint32_t n)
 /* 原料区视觉靠近：此阶段完全不使用里程计，只用实时圆心误差驱动ZDT速度模式。 */
 #define RDK_CENTER_TARGET_X      320
 #define RDK_CENTER_TARGET_Y      240
-#define RDK_CENTER_TOL_PX        3
+#define RDK_CENTER_TOL_PX        5
+#define RDK_CENTER_FINE_PX       6.0f /* 转盘对位末端减速范围 */
 #define RDK_CENTER_KP_RPM_PX     0.35f
 #define RDK_CENTER_MIN_RPM       4        /*比例段下限,乘速度系数后约2.7RPM*/
 #define RDK_CENTER_MAX_RPM       40
@@ -444,7 +445,7 @@ static void pulse_build(int32_t out[MOTOR_NUM], uint8_t dir, uint32_t n)
 #define RAW_REGION_ARM_WAIT_MS   400u    /*原料区第3/5步(RIGHT_ARM/TRANSFER)与第9步PAIR_MOVE夹爪轴等待上限(2026-12-16 03:07, 800→400ms)*/
 #define RAW_REGION_TARGET_ARM_WAIT_MS 600u /*原料区第1步TARGET夹爪轴等待上限(2026-12-16 03:49, 700→600ms) */
 #define RAW_REGION_RETURN_ARM_WAIT_MS 800u /*原料区第8步RETURN夹爪轴等待上限(2026-12-16 16:02, 1000→800ms) */
-#define RAW_REGION_READY_WAIT_MS      400u /*原料区对位锁位后7号轴回2100(READY)等待上限(2026-12-16 16:02, 原1000ms) */
+#define RAW_CHASSIS_HOLD_SETTLE_MS   300u /* 转盘对位后，7号轴回识别位与底盘停稳并行 */
 #define BELT_POS_TOL             200     /*到站同步带回读兜底容差(脉冲)*/
 
 /* ---- 动态中断优先级调度(2026-11-14): 数值越小越高, ≥5可调FromISR ----
@@ -646,7 +647,6 @@ typedef enum
     PHASE_RDK_ARM_PRE = 15,
     PHASE_RDK_GRAB_TRIG = 16,
     PHASE_RDK_GRAB_SEQ = 17,
-    PHASE_RDK_ARM_POST = 18,
     PHASE_STATION_PLACE = 19,
     PHASE_RDK_CHASSIS_HOLD = 20,
     PHASE_RDK_GRAB_REGION = 22 /* 三区共用抓取序列，首组目标由报告区域决定 */
@@ -960,7 +960,6 @@ static struct {
 } grab_plan;
 static TickType_t   grab_step_tick = 0;
 static TickType_t   grab_trig_tick = 0;
-static TickType_t   raw_chassis_hold_tick = 0;
 
 /* 前两块返回7040/ARM_RAW_DEBUG_RETURN_PUL/21000；第三块同步带保持1540、夹爪轴收回、丝杆12500。 */
 enum { GRAB_ST_SERVO180, GRAB_ST_SERVO270, GRAB_ST_LIFT,
@@ -1011,8 +1010,8 @@ static const RawRegionStep raw_region_steps[RAW_REGION_STEP_COUNT] = {
     { 0, 1, 150u, 0, 0, 0, RDK_RAW_REGION_OPEN_DEG }, /* 松开固定150ms(2026-12-16 03:49, 原300) */
     { MOTOR_GRAB_WAIT_BELT | MOTOR_GRAB_WAIT_LIFT | MOTOR_GRAB_WAIT_RM,
       0, 800u, 7100, 2000u, ARM_RAW_READY_PUL, 0 }, /* 前两块返回总窗800ms(2026-12-16 16:02, 1000→800)；轴上限800；第三块使用独立收尾目标(轴1s+固定100ms)。 */
-    /* 连抓分支：确认离槽后换槽并横移，最后单独下放。 */
-    { MOTOR_GRAB_WAIT_LIFT, 1, 300u, 0, 14200u, 0, 0 }, /* PAIR_LIFT(2026-12-16 16:08): 固定等300ms(原800窗口), ACC255; 不足300ms时9F提前也固定等满 */
+    /* 连抓分支：先抬丝杆，到位或等满200ms后换槽并横移，最后单独下放。 */
+    { MOTOR_GRAB_WAIT_LIFT, 0, 200u, 0, 14200u, 0, 0 },
     { MOTOR_GRAB_WAIT_BELT | MOTOR_GRAB_WAIT_RM, 0, 800, 0, 0, 0, RDK_RAW_REGION_PRECLAW_DEG },
     { MOTOR_GRAB_WAIT_LIFT, 0, 800, 0, RAW_REGION_PICK_PUL, 0, 0 },
 };
@@ -1041,7 +1040,7 @@ static struct {
 #define RING_COARSE_LIFT_TARGET  53000u  /* 2026-12-15 19:39 粗对位后丝杆下放目标(原51000) */
 #define RING_COARSE_LIFT_ACC     255u    /* 下放加速度档位 */
 #define RING_COARSE_LIFT_WAIT_MS 1000u   /* 等下放到位的窗口(9F或超时; 2026-12-15 1s; 理论约0.39s) */
-#define CHASSIS_HOLD_SETTLE_MS   100u    /* 原料/圆环站点：停车后等待100ms再锁存四轮位置(2026-12-16 16:02, 300→100ms) */
+#define CHASSIS_HOLD_SETTLE_MS   100u    /* 圆环站点停车后等待100ms再锁住四轮位置 */
 /* 2026-12-16: 圆环区(粗加工/暂存)视觉对位完成后是否重标陀螺仪软件Yaw基准。
    1=校准(原行为)；0=不校准，用视觉对位后的实际朝向(定位yaw)替代陀螺仪基准。当前=0。 */
 #define RING_STATION_GYRO_CALIB  1
@@ -1069,7 +1068,7 @@ static StationPlace station_place;
    已接近1s放行窗口；其它阶段保持248，避免竖直负载触发堵转保护。 */
 static uint8_t place_lift_acc_next = LIFT_POS_ACC;
 static const struct { int32_t belt; uint16_t arm; } place_ring_target[3] = {
-    {5344, ARM_RING_1_PUL}, {7036, ARM_RING_2_PUL}, {8742, ARM_RING_3_PUL}   /* 当前圆环位置标定(2026-12-15 21:54)；放料及粗加工取回共用 */
+    {5394, ARM_RING_1_PUL}, {7096, ARM_RING_2_PUL}, {8792, ARM_RING_3_PUL}   /* 当前圆环位置标定(2026-12-16 17:56)；放料及粗加工取回共用 */
 };
 
 static uint8_t      debug_rdk_center_sent = 0;
@@ -1101,7 +1100,7 @@ static struct {
     TickType_t tick;
 } debug_approach;
 static int8_t       debug_qr_scan_dir = 1;
-static TaskHandle_t qr_report_handle = NULL;  /*到扫码区创建/成功后删除的显示转发任务*/
+static TaskHandle_t qr_report_handle = NULL;  /* 首次扫码成功后启动显示上报。 */
 #define DEBUG_QR_SCAN_COUNTS 300000  /*到站后沿原方向低速找码，最多约458mm*/
 static void task_step_done(void);
 static void turn_run_start(float start_yaw, float delta, uint8_t accumulate);
@@ -1283,7 +1282,7 @@ void Motor_GrabGetStatus(MotorGrabStatus_t *out)
     memset(out, 0, sizeof(*out));
     out->vision_tx = (uint8_t)(debug_rdk_center_active && debug_rdk_center_sent);
     out->color = grab_region.color;
-    if (phase == PHASE_RDK_ARM_PRE || phase == PHASE_RDK_ARM_POST)
+    if (phase == PHASE_RDK_ARM_PRE || phase == PHASE_RDK_CHASSIS_HOLD)
     {
         out->active = out->started = 1;
         out->stage = phase == PHASE_RDK_ARM_PRE ? 1u : 2u;
@@ -1674,13 +1673,13 @@ static void debug_no_next_start(void)
         no_next_retry = NEXT_RETRY_FAULT;
         no_next_retry_tick = xTaskGetTickCount();
     }
-    if (phase != PHASE_RDK_GRAB_SEQ && phase != PHASE_RDK_GRAB_REGION && phase != PHASE_RDK_ARM_POST &&
+    if (phase != PHASE_RDK_GRAB_SEQ && phase != PHASE_RDK_GRAB_REGION &&
         phase != PHASE_RDK_ARM_PRE && phase != PHASE_RDK_GRAB_TRIG &&
         phase != PHASE_RDK_CHASSIS_HOLD)
         grab_fault.reason = MOTOR_GRAB_FAULT_NONE;
     debug_rdk_ring_stop();
     if (phase == PHASE_RDK_ARM_PRE ||
-        phase == PHASE_RDK_ARM_POST || phase == PHASE_RDK_GRAB_SEQ || phase == PHASE_RDK_GRAB_REGION ||
+        phase == PHASE_RDK_GRAB_SEQ || phase == PHASE_RDK_GRAB_REGION ||
         phase == PHASE_RDK_CHASSIS_HOLD)
         Arm_ZDT_Stop();
     raw_debug_full = 0;
@@ -1883,7 +1882,7 @@ static void grab_pick_complete(void)
     {
         if (grab_plan.next_region)
         {
-            /* 确认抬离车载槽后消费缓存，本次最多再抓这一块。 */
+            /* 抬升等待结束后使用缓存，本次最多再抓这一块。 */
             taskENTER_CRITICAL();
             grab_region.pick = (uint8_t)(grab_pick_index + 1u);
             grab_region.color = grab_plan.next_color;
@@ -2044,11 +2043,6 @@ static void raw_region_run(void)
              (step->fixed_wait || (raw_region.done & raw_region.axes) != raw_region.axes)) return;
     if (raw_region.step == RAW_PAIR_LIFT)
     {
-        if (!(raw_region.done & MOTOR_GRAB_WAIT_LIFT))
-        {
-            grab_fail(MOTOR_GRAB_FAULT_LIFT);
-            return;
-        }
         grab_pick_complete();
         return;
     }
@@ -2084,15 +2078,32 @@ static void debug_rdk_center_return_done(void)
     }
 }
 
+static void qr_report_success(void)
+{
+    if (qr_report_handle != NULL)
+    {
+        xTaskNotifyGive(qr_report_handle);
+    }
+    else if (xTaskCreate(UART8_ReportTask, "TLink", 256, NULL, 2,
+                         &qr_report_handle) != pdPASS)
+    {
+        /* 创建失败时仍把已经确认的任务码发给显示屏。 */
+        UART8_SendTaskCode();
+    }
+}
+
 static void debug_qr_scan_found(void)
 {
-    RDK_Qr_Stop();
     debug_qr_scan_active = 0;
     debug_qr_scan_done = 1;
-    /* 转发任务(TLink)不再删除: 全程保留1s轮询, 夹取/放置计数一变即发屏(最多1s延迟)。
-       此处主动补发一行任务码, 不依赖轮询, 扫码即上屏。 */
-    UART8_SendTaskCode();
     debug_point_pause_start(3, DEBUG_POINT_BEEP_MS);
+}
+
+static void qr_scan_no_code(void)
+{
+    array_mode = 0;
+    run_fault = MOTOR_RUN_FAULT_QR;
+    debug_no_next_start();
 }
 
 static void debug_line_start(int32_t value, uint8_t relative, float heading)
@@ -2124,10 +2135,6 @@ static void debug_qr_scan_start(void)
         debug_point_pause_start(3, DEBUG_POINT_BEEP_MS);
         return;
     }
-    if (qr_report_handle == NULL &&
-        xTaskCreate(UART8_ReportTask, "TLink", 256, NULL, 2,
-                    &qr_report_handle) != pdPASS)
-        qr_report_handle = NULL;         /*创建失败不阻塞扫码, 下次到站重试*/
     debug_line_start(debug_qr_scan_dir * DEBUG_QR_SCAN_COUNTS, 1, (float)debug_route_heading);
     debug_qr_scan_active = 1;
     phase = PHASE_SLOW;
@@ -2140,10 +2147,7 @@ static int rdk_center_axis_speed(float error)
     if (speed < (float)RDK_CENTER_MIN_RPM) speed = (float)RDK_CENTER_MIN_RPM;
     if (speed > (float)RDK_CENTER_MAX_RPM) speed = (float)RDK_CENTER_MAX_RPM;
     speed *= RDK_CENTER_SPEED_SCALE;
-    /* Fine approach inside 2x tolerance (~6px): ~0.4 RPM/px, min 1.2 (rounds
-       to 2 RPM), so the tight +/-3 px window is entered at crawl speed and the
-       stopping distance stays well inside one window width - no ping-pong. */
-    if (fabsf(error) <= 2.0f * RDK_CENTER_TOL_PX)
+    if (fabsf(error) <= RDK_CENTER_FINE_PX)
     {
         speed = fabsf(error) * 0.4f;
         if (speed < 1.2f) speed = 1.2f;
@@ -2194,35 +2198,34 @@ static void debug_rdk_center_found(void)
     }
     else
     {
-        raw_chassis_hold_tick = xTaskGetTickCount();
         phase = PHASE_RDK_CHASSIS_HOLD;
+        if (!Arm_ZDT_SetTarget(ARM_RAW_READY_PUL))
+        {
+            grab_fail(MOTOR_GRAB_FAULT_ARM);
+            return;
+        }
+        grab_wait_start();
     }
 }
 
-/* 真实原料区及1E：转盘定位后建立位置保持，仅RM预定位，丝杆保持提前准备的2000。 */
+/* 真实原料区及1E：300ms内7号轴回识别位，丝杆保持2000。 */
 static void debug_raw_chassis_hold_run(void)
 {
-    station_wheels_stop(); /* 停稳等待的100ms内停车指令经节流，不随2ms循环每圈重发。 */
+    station_wheels_stop();
     if (!Arm_ZDT_Ready())
     {
         grab_fail(MOTOR_GRAB_FAULT_ARM);
         return;
     }
-    if ((xTaskGetTickCount() - raw_chassis_hold_tick) <
-        pdMS_TO_TICKS(CHASSIS_HOLD_SETTLE_MS)) return;
+    if ((xTaskGetTickCount() - grab_step_tick) <
+        pdMS_TO_TICKS(RAW_CHASSIS_HOLD_SETTLE_MS)) return;
     if (!motor_hold_current())
     {
         grab_fail(MOTOR_GRAB_FAULT_CHASSIS);
         return;
     }
     raw_chassis_held = 1;
-    if (!Arm_ZDT_SetTarget(ARM_RAW_READY_PUL))
-    {
-        grab_fail(MOTOR_GRAB_FAULT_ARM);
-        return;
-    }
-    grab_wait_start();
-    phase = PHASE_RDK_ARM_POST;
+    grab_color_start(grab_pick_index < 3u ? grab_pick_index : 2u);
 }
 
 static void debug_rdk_return_start(const OdomData_t *o)
@@ -2713,7 +2716,7 @@ static void debug_approach_start(void)
     debug_approach.belt_done = debug_approach.lift_done = 0;
     debug_approach.lift_active = (uint8_t)(point == RP_RAW);
     debug_approach.tick = xTaskGetTickCount();
-    arm = point == RP_RAW ? ARM_RAW_READY_PUL : ARM_RING_PRE_PUL;
+    arm = point == RP_RAW ? ARM_RAW_ENTRY_PUL : ARM_RING_PRE_PUL;
     if (!Arm_ZDT_SetTarget(arm))
     {
         if (point == RP_RAW) grab_fail(MOTOR_GRAB_FAULT_ARM);
@@ -2918,7 +2921,7 @@ static void debug_raw_prepare(void)
     else
     {
         raw_belt_pos_goto(RDK_RAW_BELT_POS);
-        if (!Arm_ZDT_SetTarget(ARM_RAW_READY_PUL))
+        if (!Arm_ZDT_SetTarget(ARM_RAW_ENTRY_PUL))
         {
             grab_fail(MOTOR_GRAB_FAULT_ARM);
             return;
@@ -3313,7 +3316,7 @@ static void station_place_run(void)
             /* 同步带与7号轴同时对环(2026-12-15 18:07): 环3 带/轴各1500ms; 环1/2 带500ms、轴900ms。 */
             station_place_move(PLACE_AXIS_BELT | PLACE_AXIS_ARM, place_ring_target[ring].belt,
                                place_ring_target[ring].arm, 0);
-            if (ring == 2u)   /* 环3：带8745/轴2490 最远 */
+            if (ring == 2u)   /* 环3：带8792/轴2440 最远 */
             {
                 station_place.belt_wait_ms = 1500u;
                 station_place.arm_wait_ms  = 1500u;
@@ -4562,31 +4565,6 @@ void MotorTask(void *pvParameters)
             continue;
         }
 
-        /*---- 转盘定位后机构预定位：底盘保持固定位置，里程计持续读取 ----*/
-        if (phase == PHASE_RDK_ARM_POST)
-        {
-            /* 对位后等待夹爪轴到原料区取料预定位，丝杆保持2000，不下发21000也不再等待丝杆。 */
-
-            if (!raw_chassis_held) Motor_Stop();
-            if (!Arm_ZDT_Ready())
-            {
-                grab_fail(MOTOR_GRAB_FAULT_ARM);
-            }
-            else
-            {
-                if (Arm_ZDT_AtTargetWithin(RAW_REGION_READY_WAIT_MS))
-                {
-                    /* 预定位完成(轴到2100或满400ms放行): 按本批块序发颜色, 开触发通道, 等RDK触发帧。 */
-                    uint8_t pick = grab_pick_index;
-
-                    if (pick > 2u) pick = 2u;
-                    grab_color_start(pick);
-                }
-            }
-            vTaskDelay(pdMS_TO_TICKS(STATION_LOOP_MS));
-            continue;
-        }
-
         if (phase == PHASE_RDK_CENTER)
         {
             debug_rdk_center_run();
@@ -5092,7 +5070,7 @@ void MotorTask(void *pvParameters)
         }
 
         /*---- 缓行直行+扫码段(10ms 周期; 里程计1/vy前后通道) ----
-           低速逼近+二维码判停; 扫到码或到位即完成步骤(码的位置即最终停靠点) */
+           低速逼近，收到任务码才算成功；达到行程上限仍无任务码时停车报错。 */
         if (phase == PHASE_SLOW)
         {
             OdomData_t o;
@@ -5113,26 +5091,29 @@ void MotorTask(void *pvParameters)
             if (state != POS_FAILED && RDK_Qr_Take(digits))
                 qr_found = UART8_InjectTask(digits);
 
-            if (debug_route_active && debug_qr_scan_active)
+            if (qr_found)
             {
-                if (qr_found)
+                RDK_Qr_Stop();
+                qr_report_success();
+                if (debug_route_active && debug_qr_scan_active)
                     debug_qr_scan_found();
-                else if (state == POS_FAILED || state == POS_REACHED)
-                    debug_no_next_start();
                 else
-                {
-                    line_move(debug_qr_scan_dir * POS_QR_SLOW_RPM, yaw_hold, straight_tune_defaults);
-                }
+                    task_step_done();
+            }
+            else if (state == POS_REACHED)
+            {
+                qr_scan_no_code();
             }
             else if (state == POS_FAILED)
             {
-                pos_run_abort();
+                if (debug_route_active && debug_qr_scan_active)
+                    debug_no_next_start();
+                else
+                    pos_run_abort();
             }
-            else if (qr_found || state == POS_REACHED)
+            else if (debug_route_active && debug_qr_scan_active)
             {
-                RDK_Qr_Stop();
-                if (qr_found) UART8_SendTaskCode();
-                task_step_done();                      /*扫到码/到位: 推进步骤*/
+                line_move(debug_qr_scan_dir * POS_QR_SLOW_RPM, yaw_hold, straight_tune_defaults);
             }
             else
             {

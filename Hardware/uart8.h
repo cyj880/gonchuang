@@ -4,7 +4,7 @@
 #include "stm32f4xx.h"
 
 /**
-  * UART8 TX（PE1）连接任务码显示屏的USART2_RX（PA3），115200-8-N-1，共地。
+  * UART8 TX（PE1）连接任务码显示屏的USART1_RX（PA10），115200-8-N-1，共地。
   * STM32通过USART3从RDK接收扫码。UART8仅启用PE1 TX，PE0留空。
   *
   * 任务码（二维码原文，例如 "426+213+432+123"）：
@@ -95,6 +95,6 @@ void     UART8_StatClear(void);           /* 三项计数清零并立刻上报 *
 /* 可选任务：只在内容变化时转发（任务码变了发任务码行，计数变了发状态行），
    不做周期心跳。不需要自动转发可以不创建该任务，改在需要的地方直接调
    UART8_SendTaskCode() / UART8_SendStat() */
-void     UART8_ReportTask(void *pvParameters);
+void     UART8_ReportTask(void *pvParameters); /* 首次扫码成功后启动，通知可立即上报。 */
 
 #endif

@@ -251,9 +251,7 @@ int main(void)
     startup_create_task(MotorTask, "Motor", 2048, 2);  /* 四轮电机 */
     startup_create_task(OdomTask, "Odom", 2048, 3);    /* 连续RS485里程计 */
     startup_create_task(LCD_Task, "LCD", 1024, 1);     /* TFT显示 */
-//    UART8_ReportTask 不在此创建：由 MotorTask 在到扫码区开始找码时动态创建
-//    (qr_report_handle)，之后全程保留1s轮询转发任务码/状态行——开关见
-//    main.c 的 ROUTE_QR_SCAN_ENABLE / g_route_qr_scan_enable（当前=1，到扫码区自动创建）。
+    /* UART8_ReportTask 由 MotorTask 在首次扫码成功后启动，避免把开机预置码当作扫码结果。 */
 
     LCD_ShowString(0, 72, "Starting RTOS...", LCD_6X8);
     vTaskStartScheduler();

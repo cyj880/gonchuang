@@ -132,7 +132,7 @@ typedef struct
 uint8_t Motor_RouteGetStatus(MotorRouteStatus *out); /*仅LOAD/MOTION故障时只读诊断*/
 void Motor_DebugRunStart(uint8_t selection); /* 一键启动(1/2批, 3=连续两批), 供0x13帧与外接启动按键共用 */             /*未知下一段时返回1，供LCD显示no next*/
 enum { MOTOR_RUN_FAULT_NONE, MOTOR_RUN_FAULT_ODOM,
-       MOTOR_RUN_FAULT_PROGRESS, MOTOR_RUN_FAULT_TIMEOUT };
+       MOTOR_RUN_FAULT_PROGRESS, MOTOR_RUN_FAULT_TIMEOUT, MOTOR_RUN_FAULT_QR };
 uint8_t Motor_RunFault(void); /* ODOM等待恢复后清除；其他行驶故障保持到新运动/06。 */
 uint8_t Motor_OdomWaiting(void); /*1=编码器离线停车等恢复，保留当前动作及路线。*/
 typedef struct
