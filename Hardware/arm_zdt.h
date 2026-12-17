@@ -27,9 +27,9 @@
 #define ARM_RING_PRE_PUL          1257u /* 旧190°：圆环站视觉预定位 */
 #define ARM_ROUGH_HOME_PUL          99u /* 旧15°：粗加工取料/取回收臂 */
 #define ARM_STORAGE_HOME_PUL       119u /* 旧18°：暂存取料/取回收臂 */
-#define ARM_RING_1_PUL            2410u /* 环1(2026-12-08实车, 配带5394) */
-#define ARM_RING_2_PUL            1545u /* 环2(2026-12-11, 原1540, 配带7096) */
-#define ARM_RING_3_PUL            2440u /* 环3(2026-12-15 18:42, 原2490, 配带8792) */
+#define ARM_RING_1_PUL            2408u /* 环1(2026-12-16 20:14, 原2410, 配带5396) */
+#define ARM_RING_2_PUL            1545u /* 环2(2026-12-11, 原1540, 配带7095) */
+#define ARM_RING_3_PUL            2439u /* 环3(2026-12-16 20:14, 原2440, 配带8792) */
 
 /* 上电碰撞回零(2026-12-05)：与丝杆/同步带共用Zdt_HomeProfile，main.c在调度器启动前调用。
    向坐标减小方向(3000→0)撞机械限位，完成后把停留位置清零。 */
@@ -57,6 +57,7 @@ void Arm_ZDT_OnCanRx(const volatile CanRxMsg *frame);
 void Arm_ZDT_Poll(void);
 uint8_t Arm_ZDT_MoveManual(uint16_t pul); /* 只下发，不等待回包。 */
 uint8_t Arm_ZDT_SetTarget(uint16_t pul);
+uint8_t Arm_ZDT_SetTargetSpeed(uint16_t pul, uint16_t speed_rpm, uint8_t acc); /* 指定转速/档位下发(取回专用) */
 /* 2026-12-05起地址7不再让流程停车：Ready恒为1(各流程的检查保留)，到位等待由AtTarget满1秒放行。
    LinkOk/Late只供屏幕诊断：LinkOk=在线+状态帧未过期+无堵转标志，Late=已超等待上限且仍未到位。 */
 uint8_t Arm_ZDT_Ready(void);

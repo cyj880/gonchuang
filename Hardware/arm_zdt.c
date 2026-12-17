@@ -98,14 +98,19 @@ uint8_t Arm_ZDT_Ready(void)
     return 1u;
 }
 
-static uint8_t arm_send_target(uint16_t pul)
+static uint8_t arm_send_target_ex(uint16_t pul, uint16_t speed_rpm, uint8_t acc)
 {
     if ((!online || xTaskGetTickCount() - last_status >= pdMS_TO_TICKS(ARM_LINK_MS) ||
          !(flags & ARM_FLAG_ENABLED)) &&
         !Emm_V5_En_Control(ARM_ZDT_ADDR, true, false))
         return 0u;
-    return Emm_V5_Pos_Control(ARM_ZDT_ADDR, ARM_ZDT_DIR, ARM_ZDT_SPEED_RPM,
-                              ARM_ZDT_ACC, pul, true, false);
+    return Emm_V5_Pos_Control(ARM_ZDT_ADDR, ARM_ZDT_DIR, speed_rpm,
+                              acc, pul, true, false);
+}
+
+static uint8_t arm_send_target(uint16_t pul)
+{
+    return arm_send_target_ex(pul, ARM_ZDT_SPEED_RPM, ARM_ZDT_ACC);
 }
 
 uint8_t Arm_ZDT_MoveManual(uint16_t pul)
@@ -137,6 +142,25 @@ uint8_t Arm_ZDT_SetTarget(uint16_t pul)
     motion = ARM_MOTION_AUTO; /* 多帧发送失败也让调用方可以向本轴下发停止。 */
     target = pul;
     return arm_send_target(pul);
+}
+
+/* 指定转速/加速度档下发(仅取回步骤用)：其余逻辑与 Arm_ZDT_SetTarget 一致。 */
+uint8_t Arm_ZDT_SetTargetSpeed(uint16_t pul, uint16_t speed_rpm, uint8_t acc)
+{
+    uint32_t mask;
+
+    if (pul > ARM_ZDT_MAX_PUL || !Arm_ZDT_Ready()) return 0u;
+    if (motion == ARM_MOTION_AUTO && target == pul) return 1u;
+
+    mask = __get_PRIMASK();
+    __disable_irq();
+    accepted = status_pending = 0u;
+    __set_PRIMASK(mask);
+    arrived = saw_moving = 0u;
+    move_start = xTaskGetTickCount();
+    motion = ARM_MOTION_AUTO;
+    target = pul;
+    return arm_send_target_ex(pul, speed_rpm, acc);
 }
 
 uint8_t Arm_ZDT_AtTargetWithin(uint16_t limit_ms)

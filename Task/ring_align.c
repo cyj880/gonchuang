@@ -4,7 +4,7 @@
 
 #define RING_TIMEOUT_MS 60000u
 #define RING_TEST_MS 500u
-#define RING_TOL_PX 1.0f      /* 圆环对位 XY 容差：±1 px(2026-12-15 18:26, 原1.5) */
+#define RING_TOL_PX 1.0f      /* 圆环精对位：中间环 X、Y 各 ±1 px(2026-12-16 23:17, 原±2px) */
 #define RING_TARGET_X_PX 320
 #define RING_MID_TARGET_X_PX 320 /* 中间环(points[1])期望X：完整站点X判定单独用它，实车有固定偏差时只改这里 */
 #define RING_TARGET_Y_PX 240  /* modes 0/4 center average Y; mode 3 is yaw only */
@@ -14,11 +14,12 @@
 #define RING_HOLD_YAW_CDEG 70 /* Yaw 超过0.7°才清零进度 */
 /* 2026-12-15: 对位控制律改为西理工开源视觉对位同款(USER_Code/chassis_control.c visual_pos_adj):
    纯P(v=Kp*err) + 误差非零时保证最小速度 + 最大速度限幅；容差内仍持续推向中心(目标不置0，
-   误差恰为0才停)；完成判据由"15个新帧"改为"连续停留在容差内 1.0s"(开源 delay_visual>200×5ms)。
+   误差恰为0才停)；完成判据为连续停留在容差内达到对应模式的确认时间。
    无积分/微分；输出仍经 ramp_output 的加减速限幅。 */
 #define RING_P_KP_XY        0.5f   /* XY P增益：RPM/px (2026-12-15 1.2→0.5: 末端降速，原开源值1.2) */
 #define RING_P_XY_MIN_RPM   0.05f  /* 误差非零最小速度(2026-12-15 0.5→0.1→0.05: 末端降速) */
 #define RING_P_XY_MAX_RPM   24.0f  /* XY 速度上限(沿用原远段上限) */
+
 #define RING_P_XY_NEAR_PX     4.0f   /* 末端区：|误差|<=4px 时封顶(2026-12-15, 原2) */
 #define RING_P_XY_NEAR_MAX_RPM 0.3f  /* 末端最大速度(2026-12-16 02:15 稍稍加快: 0.2→0.3RPM) */
 #define RING_P_KP_YAW       0.02f  /* Yaw P增益：RPM/0.01° (2026-12-15 0.038→0.02: 末端降速) */
@@ -26,9 +27,9 @@
 #define RING_P_YAW_MAX_RPM  8.0f   /* 沿用原 yaw 上限 */
 #define RING_P_YAW_NEAR_CDEG    150.0f /* 末端区：|yaw|<=1.5° 封顶(2026-12-15, 原1°) */
 #define RING_P_YAW_NEAR_MAX_RPM 0.2f   /* 末端最大旋转(2026-12-16 02:15 稍稍加快: 0.15→0.2RPM) */
-#define RING_FINE_XY_CORR_MIN_RPM  0.3f  /* 仅圆环精对位：单轴超差后的最小修正速度 */
+#define RING_FINE_XY_CORR_MIN_RPM  0.5f  /* 仅圆环精对位：单轴超差后的最小修正速度 */
 #define RING_FINE_YAW_CORR_MIN_RPM 0.2f  /* 仅圆环精对位：Yaw超差后的最小修正速度 */
-#define RING_SETTLE_MS      1000u  /* 模式0 连续在容差内的时间(开源 delay_visual 200×5ms) */
+#define RING_SETTLE_MS      500u   /* 圆环精对位连续达标时间 */
 #define RING_COARSE_XY_PX     5.0f  /* 2026-12-15 18:26 粗对位门限: |ex|,|ey|<=5px(原10) */
 #define RING_COARSE_YAW_CDEG  200   /* 粗对位门限: |yaw|<=2.0° */
 #define RING5_SETTLE_MS     500u   /* 模式5 码垛连续在容差内时间(开源目标3: 每拍+2×5ms≈0.5s) */
@@ -88,7 +89,7 @@ static int8_t yaw_sign = -1; /* OP3/FF实测有效：正视觉Yaw用负旋转，
 static uint32_t start_ms, step_ms, last_sequence, test_ms, test_sequence;
 static uint8_t settled, test_after_valid;
 static uint32_t settle_start_ms; /* 2026-12-15: 连续在容差内的起点(ms) */
-static uint8_t fine_stage;       /* 0=粗对位(到10px/2°) 1=精对位(±1.5px/±0.4°) */
+static uint8_t fine_stage;       /* 0=粗对位，1=精对位 */
 static uint8_t coarse_reached;   /* 1=粗对位已到位, 等主控下放丝杆后调 EnterFine */
 static int8_t test_sign;
 static int16_t test_before, test_after;
@@ -288,8 +289,13 @@ static float station_center_speed(RingXYPid *pid, float error, const RDK_RingRes
         speed = RING_P_XY_NEAR_MAX_RPM * distance / RING_P_XY_NEAR_PX;
     else
         speed = RING_P_XY_NEAR_MAX_RPM + RING_P_KP_XY * (distance - RING_P_XY_NEAR_PX);
-    if (align_mode == 0 && fine_stage && distance > RING_TOL_PX && speed < RING_FINE_XY_CORR_MIN_RPM)
-        speed = RING_FINE_XY_CORR_MIN_RPM;
+    if (align_mode == 0 && fine_stage && distance > RING_TOL_PX)
+    {
+        /* 中间环坐标为整数像素，精对位单独调整 3、4 px 两档。 */
+        if (distance == 3.0f) speed = 0.6f;
+        else if (distance == 4.0f) speed = 0.7f;
+        else if (speed < RING_FINE_XY_CORR_MIN_RPM) speed = RING_FINE_XY_CORR_MIN_RPM;
+    }
     if (speed < RING_P_XY_MIN_RPM) speed = RING_P_XY_MIN_RPM;
     if (speed > RING_P_XY_MAX_RPM) speed = RING_P_XY_MAX_RPM;
     return error < 0.0f ? -speed : speed;
@@ -500,9 +506,8 @@ void RingAlign_Update(const RDK_RingResult *r, uint32_t now_ms, RingAlignMotion 
     { next = ALIGN_FORWARD; vy = 3; settled = 0; }
     else if (mask == 14 && (align_mode != 3 || full_result(r)))
     {
-        /* 原料区(align_mode==4)定位容差放大一倍(2026-12-11)：原料区只校XY不校yaw，
-           且三块物料分布宽，2px 会让车反复来回修正，放宽到4px。 */
-        float tol_px = (align_mode == 4) ? 2.0f * RING_TOL_PX : RING_TOL_PX; /* 2026-12-15: 浮点(原料区仍2倍, 即±3px平均) */
+        /* 独立调试模式4仍按三个点的平均位置判断，容差独立于圆环精对位。 */
+        float tol_px = (align_mode == 4) ? 2.0f : RING_TOL_PX;
         /* 使用最新一帧三环中心点平均（非滑动平均），减少延迟影响 */
         sum_x = (int)r->points[0].x + (int)r->points[1].x + (int)r->points[2].x - 3 * RING_TARGET_X_PX;
         sum_y = (int)r->points[0].y + (int)r->points[1].y + (int)r->points[2].y - 3 * RING_TARGET_Y_PX;
@@ -561,7 +566,7 @@ void RingAlign_Update(const RDK_RingResult *r, uint32_t now_ms, RingAlignMotion 
                 return;
             }
 
-            /* 精对位阶段: 图像Y控制车体vx，图像X控制vy：误差非零就按纯P推(含容差内 ±1px)。 */
+            /* 精对位阶段: 图像Y控制车体vx，图像X控制vy：容差内仍按非零误差向中心修正。 */
             if (ex || ey)
             {
                 vy = station_center_speed(&xy_pid_y, -(float)ex, r);
